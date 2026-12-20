@@ -43,8 +43,10 @@ pub const Journal = struct {
         var iteration: u64 = 0;
 
         while (iteration < iteration_max) : (iteration += 1) {
+            journal.session.journal_signal.reset();
+
             try journal.step();
-            try journal.io.sleep(.fromMilliseconds(tick_ms), .awake);
+            try journal.session.journal_signal.wait(journal.io);
         }
 
         assert(iteration == iteration_max);
@@ -62,12 +64,6 @@ pub const Journal = struct {
 };
 
 const iteration_max: u64 = 1 << 48;
-const tick_ms: i64 = 100;
-
-comptime {
-    assert(tick_ms > 0);
-    assert(tick_ms < std.time.ms_per_s);
-}
 
 const testing = std.testing;
 

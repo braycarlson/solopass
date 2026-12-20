@@ -1,2 +1,5 @@
-extend_select = ["TS019", "TS022", "TS026", "TS027", "TS033", "TS043", "TS046", "TS053", "TS055"]
+select = ["ALL"]
 parameter_exempt_types = ["Glyph", "Layout", "Paint", "Raster", "Wordmark"]
+
+[extend-per-file-ignores]
+"tools/*.py" = ["TS004", "TS016"]

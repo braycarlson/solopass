@@ -15,8 +15,8 @@ const extra_files = [_][]const u8{
 };
 
 const generated_paths = [_][]const u8{};
-const test_registries = [_][]const u8{"src/unit_tests.zig"};
-const entry_points = [_][]const u8{ "main.zig", "unit_tests.zig" };
+const test_registries = [_][]const u8{ "src/tidy.zig", "src/unit_tests.zig" };
+const entry_points = [_][]const u8{ "main.zig", "tidy.zig", "unit_tests.zig" };
 const boundary_exempt = [_][]const u8{ "main.zig", "unit_tests.zig" };
 const neutral_markers = [_][]const u8{"capa" ++ "bilities."};
 

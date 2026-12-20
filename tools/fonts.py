@@ -2,7 +2,6 @@ import hashlib
 import io
 import itertools
 import urllib.request
-import zipfile
 
 import uharfbuzz
 
@@ -12,9 +11,10 @@ from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0, table__k_e_r_n
 
 
-ARCHIVE_SHA256 = '15f066d58dcb99fb10014a49913009fdaf41e464cfb8851a44b44e593c95d3d8'
-ARCHIVE_URL = 'https://github.com/vercel/geist-font/releases/download/v1.9.2/geist-font-v1.9.2.zip'
 ASSETS = Path(__file__).resolve().parent.parent / 'assets'
+COMMIT = '7925f50f649b3813257faf2f4c0b381011f434f1'
+DIGEST_LENGTH = 64
+SOURCE_URL = f'https://raw.githubusercontent.com/googlefonts/atkinson-hyperlegible-next/{COMMIT}'
 
 CODEPOINTS = (
     *range(0x20, 0x7F),
@@ -29,47 +29,75 @@ CODEPOINTS = (
 FEATURES = (('calt', False), ('clig', False), ('dlig', False), ('kern', True), ('liga', False))
 
 FONTS = (
-    ('geist-font/Geist/ttf/Geist-Medium.ttf', 'geist-medium.ttf'),
-    ('geist-font/Geist/ttf/Geist-Regular.ttf', 'geist-regular.ttf'),
-    ('geist-font/Geist/ttf/Geist-SemiBold.ttf', 'geist-semibold.ttf'),
+    (
+        'fonts/ttf/AtkinsonHyperlegibleNext-Medium.ttf',
+        'dd50b08b3c560846097d23baaaf6a97ffa20dd077115d23c59df68083b9ea05e',
+        'atkinson-hyperlegible-next-medium.ttf',
+    ),
+    (
+        'fonts/ttf/AtkinsonHyperlegibleNext-Regular.ttf',
+        '88ed5c31a71584c7772963b02d04bef1eb7e3d2e9c8b9cb204339b1f82cf432c',
+        'atkinson-hyperlegible-next-regular.ttf',
+    ),
+    (
+        'fonts/ttf/AtkinsonHyperlegibleNext-SemiBold.ttf',
+        '8e2fff779f35ac25239656bb0f3b2bd35959a2009e3dd21a12141c3b9030362b',
+        'atkinson-hyperlegible-next-semibold.ttf',
+    ),
 )
 
 LAYOUT_TABLES = ('GDEF', 'GPOS', 'GSUB')
-LICENSE_MEMBER = 'geist-font/OFL.txt'
-LICENSE_NAME = 'geist-license.txt'
+
+LICENSE = (
+    'OFL.txt',
+    'aca6a428580965d2297d1b718042dd427c2a9443ece3b0d02d758e161e0c4030',
+    'atkinson-hyperlegible-next-license.txt',
+)
+
 PAIR_COUNT_MAX = (0xFFFF - 14) // 6
 TRUETYPE_SIGNATURE = b'\x00\x01\x00\x00'
 
 
 def main() -> None:
-    archive = archive_download()
-    stream = io.BytesIO(archive)
+    for member, digest, name in FONTS:
+        source = source_download(digest=digest, member=member)
+        rebuilt = font_rebuild(source)
+        target = ASSETS / name
 
-    with zipfile.ZipFile(stream) as bundle:
-        for member, name in FONTS:
-            source = bundle.read(member)
-            rebuilt = font_rebuild(source)
-            target = ASSETS / name
+        target.write_bytes(rebuilt)
 
-            target.write_bytes(rebuilt)
+    member, digest, name = LICENSE
+    license_text = source_download(digest=digest, member=member)
+    license_target = ASSETS / name
 
-        license_text = bundle.read(LICENSE_MEMBER)
-        license_target = ASSETS / LICENSE_NAME
-
-        license_target.write_bytes(license_text)
+    license_target.write_bytes(license_text)
 
 
-def archive_download() -> bytes:
-    with urllib.request.urlopen(ARCHIVE_URL, timeout=120) as response:
-        archive = response.read()
-
-    digest = hashlib.sha256(archive).hexdigest()
-
-    if digest != ARCHIVE_SHA256:
-        message = f'The Geist archive hashed to {digest}, not the pinned {ARCHIVE_SHA256}.'
+def source_download(*, digest: str, member: str) -> bytes:
+    if len(digest) != DIGEST_LENGTH:
+        message = f'A SHA-256 digest is {DIGEST_LENGTH} hex characters, not {digest!r}.'
         raise ValueError(message)
 
-    return archive
+    if not member:
+        message = 'A source member needs a path inside the repository.'
+        raise ValueError(message)
+
+    if member.startswith('/'):
+        message = f'A source member is a path inside the repository, not {member!r}.'
+        raise ValueError(message)
+
+    url = f'{SOURCE_URL}/{member}'
+
+    with urllib.request.urlopen(url, timeout=120) as response:
+        data = response.read()
+
+    found = hashlib.sha256(data).hexdigest()
+
+    if found != digest:
+        message = f'{member} hashed to {found}, not the pinned {digest}.'
+        raise ValueError(message)
+
+    return data
 
 
 def font_kerning(data: bytes) -> dict[str, int]:

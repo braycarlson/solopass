@@ -20,6 +20,7 @@ const Context = struct {
     optimize: std.lang.Optimize,
     snapshot_directory: []const u8,
     steps: Steps,
+    strip: bool,
     target: std.Build.ResolvedTarget,
 };
 
@@ -32,15 +33,10 @@ const assets = [_]Asset{
     .{ .name = "busy.rgba", .path = "assets/busy.rgba" },
     .{ .name = "connected.rgba", .path = "assets/connected.rgba" },
     .{ .name = "disconnected.rgba", .path = "assets/disconnected.rgba" },
-    .{ .name = "font_medium", .path = "assets/geist-medium.ttf" },
-    .{ .name = "font_regular", .path = "assets/geist-regular.ttf" },
-    .{ .name = "font_semibold", .path = "assets/geist-semibold.ttf" },
+    .{ .name = "font_medium", .path = "assets/atkinson-hyperlegible-next-medium.ttf" },
+    .{ .name = "font_regular", .path = "assets/atkinson-hyperlegible-next-regular.ttf" },
+    .{ .name = "font_semibold", .path = "assets/atkinson-hyperlegible-next-semibold.ttf" },
     .{ .name = "icon", .path = "assets/solopass-icon-256.png" },
-};
-
-const dvui_licenses = [_]Asset{
-    .{ .name = "bitstream-vera-license.txt", .path = "src/fonts/bitstream-vera/COPYRIGHT.TXT" },
-    .{ .name = "dvui-license.txt", .path = "LICENSE" },
 };
 
 const icon_sizes = [_]u32{ 16, 24, 32, 48, 64, 128, 256, 512 };
@@ -62,6 +58,12 @@ pub fn build(builder: *std.Build) void {
         "Directory the snapshot step writes the window images to",
     ) orelse "zig-out/snapshots";
 
+    const strip = builder.option(
+        bool,
+        "strip",
+        "Strip debug info and symbol tables",
+    ) orelse strip_default(optimize);
+
     assert(snapshot_directory.len > 0);
 
     const context = Context{
@@ -78,16 +80,16 @@ pub fn build(builder: *std.Build) void {
             .test_format = builder.step("test:fmt", "Check that every source file is formatted"),
             .test_unit = builder.step("test:unit", "Run the unit tests and the tidy check"),
         },
+        .strip = strip,
         .target = target,
     };
 
     add_executable(context);
     add_unit_tests(context);
+    add_tidy_tests(context);
     add_snapshots(context);
     add_cross_check(context);
     add_format(context);
-
-    builder.getInstallStep().dependOn(context.steps.check);
 }
 
 fn add_executable(context: Context) void {
@@ -95,13 +97,14 @@ fn add_executable(context: Context) void {
     assert(context.target.result.os.tag == .linux);
 
     const builder = context.builder;
-    const dvui = window_dependency(context);
-    const module = create_module(context, "src/main.zig", dvui.module("dvui_sdl3"));
+    const ghost = ghost_dependency(context);
+    const module = create_module(context, "src/main.zig", ghost.module("ghost"), false);
     const exe = builder.addExecutable(.{ .name = "solopass", .root_module = module });
 
     builder.installArtifact(exe);
     builder.installFile("contrib/50-solopass.rules", "share/polkit-1/rules.d/50-solopass.rules");
     builder.installFile("contrib/solopass.desktop", "share/applications/solopass.desktop");
+    builder.installFile("contrib/solopass.service", "share/systemd/user/solopass.service");
 
     builder.installFile(
         "assets/solopass-icon.svg",
@@ -119,17 +122,22 @@ fn add_executable(context: Context) void {
         builder.installFile(source, target);
     }
 
-    builder.installFile("assets/geist-license.txt", "share/licenses/solopass/geist-license.txt");
+    builder.installFile(
+        "assets/atkinson-hyperlegible-next-license.txt",
+        "share/licenses/solopass/atkinson-hyperlegible-next-license.txt",
+    );
 
-    for (dvui_licenses) |license| {
-        const target = builder.fmt("share/licenses/solopass/{s}", .{license.name});
-        const install = builder.addInstallFileWithDir(dvui.path(license.path), .prefix, target);
+    const license = builder.addInstallFileWithDir(
+        ghost.path("LICENSE"),
+        .prefix,
+        "share/licenses/solopass/ghost-license.txt",
+    );
 
-        builder.getInstallStep().dependOn(&install.step);
-    }
+    builder.getInstallStep().dependOn(&license.step);
 
     const run = builder.addRunArtifact(exe);
 
+    run.addArg("--background");
     run.step.dependOn(builder.getInstallStep());
 
     context.steps.run.dependOn(&run.step);
@@ -141,19 +149,11 @@ fn add_unit_tests(context: Context) void {
     assert(context.steps.continuous_integration != context.steps.test_unit);
 
     const builder = context.builder;
-
-    const dvui = builder.dependency("dvui", .{
-        .target = context.target,
-        .optimize = context.optimize,
-        .backend = .testing,
-        .freetype = false,
-    });
-
-    const module = create_module(context, "src/unit_tests.zig", dvui.module("dvui_testing"));
+    const ghost = ghost_dependency(context);
+    const module = create_module(context, "src/unit_tests.zig", ghost.module("ghost"), false);
     const unit = builder.addTest(.{ .root_module = module, .filters = context.filters });
     const run = builder.addRunArtifact(unit);
 
-    run.has_side_effects = true;
     run.setCwd(builder.path("."));
 
     context.steps.test_unit.dependOn(&run.step);
@@ -162,13 +162,41 @@ fn add_unit_tests(context: Context) void {
     context.steps.continuous_integration.dependOn(context.steps.test_unit);
 }
 
+fn add_tidy_tests(context: Context) void {
+    assert(context.steps.test_unit != context.steps.test_all);
+    assert(context.steps.continuous_integration != context.steps.test_unit);
+
+    const builder = context.builder;
+
+    const module = builder.createModule(.{
+        .root_source_file = builder.path("src/tidy.zig"),
+        .target = builder.graph.host,
+        .optimize = .debug,
+    });
+
+    const tidy = builder.addTest(.{
+        .name = "tidy",
+        .root_module = module,
+        .filters = context.filters,
+    });
+
+    const run = builder.addRunArtifact(tidy);
+
+    run.has_side_effects = true;
+    run.setCwd(builder.path("."));
+
+    context.steps.test_unit.dependOn(&run.step);
+    context.steps.test_all.dependOn(&run.step);
+    context.steps.check.dependOn(&tidy.step);
+}
+
 fn add_snapshots(context: Context) void {
     assert(context.steps.snapshot != context.steps.check);
     assert(context.snapshot_directory.len > 0);
 
     const builder = context.builder;
-    const dvui = window_dependency(context);
-    const module = create_module(context, "src/view.zig", dvui.module("dvui_sdl3"));
+    const ghost = ghost_dependency(context);
+    const module = create_module(context, "src/view.zig", ghost.module("ghost"), true);
 
     const snapshot = builder.addTest(.{
         .name = "snapshot",
@@ -200,8 +228,8 @@ fn add_cross_check(context: Context) void {
 
         scoped.target = resolved;
 
-        const dvui = window_dependency(scoped);
-        const module = create_module(scoped, "src/main.zig", dvui.module("dvui_sdl3"));
+        const ghost = ghost_dependency(scoped);
+        const module = create_module(scoped, "src/main.zig", ghost.module("ghost"), false);
 
         const exe = builder.addExecutable(.{
             .name = builder.fmt("solopass-{s}", .{@tagName(query.os_tag.?)}),
@@ -225,26 +253,42 @@ fn add_format(context: Context) void {
     context.steps.continuous_integration.dependOn(context.steps.check);
 }
 
-fn create_module(context: Context, root: []const u8, dvui: *std.Build.Module) *std.Build.Module {
+fn create_module(
+    context: Context,
+    root: []const u8,
+    ghost: *std.Build.Module,
+    snapshots_enabled: bool,
+) *std.Build.Module {
     assert(context.target.result.ptrBitWidth() >= 32);
     assert(std.mem.startsWith(u8, root, "src/"));
     assert(std.mem.endsWith(u8, root, ".zig"));
 
     const builder = context.builder;
+    const json = builder.dependency("json", .{});
 
     const umbra = builder.dependency("umbra", .{
         .target = context.target,
         .optimize = context.optimize,
     });
 
+    const options = builder.addOptions();
+
+    options.addOption(bool, "enabled", snapshots_enabled);
+    options.addOption([]const u8, "directory", context.snapshot_directory);
+
     const module = builder.createModule(.{
         .root_source_file = builder.path(root),
         .target = context.target,
         .optimize = context.optimize,
+        .strip = context.strip,
+        .omit_frame_pointer = if (context.strip) true else null,
+        .unwind_tables = if (context.strip) .none else null,
     });
 
-    module.addImport("dvui", dvui);
+    module.addImport("ghost", ghost);
+    module.addImport("json", json.module("json"));
     module.addImport("umbra", umbra.module("umbra"));
+    module.addOptions("snapshot_options", options);
 
     for (assets) |asset| {
         module.addAnonymousImport(asset.name, .{ .root_source_file = builder.path(asset.path) });
@@ -253,15 +297,23 @@ fn create_module(context: Context, root: []const u8, dvui: *std.Build.Module) *s
     return module;
 }
 
-fn window_dependency(context: Context) *std.Build.Dependency {
+fn ghost_dependency(context: Context) *std.Build.Dependency {
     assert(context.snapshot_directory.len > 0);
     assert(context.target.result.ptrBitWidth() >= 32);
 
-    return context.builder.dependency("dvui", .{
+    return context.builder.dependency("ghost", .{
         .target = context.target,
         .optimize = context.optimize,
-        .backend = .sdl3,
-        .freetype = false,
-        .@"image-dir" = context.snapshot_directory,
+        .strip = context.strip,
     });
+}
+
+fn strip_default(optimize: std.lang.Optimize) bool {
+    assert(@backingInt(optimize) <= @backingInt(std.lang.Optimize.small));
+    assert(@typeInfo(std.lang.Optimize).@"enum".field_names.len == 4);
+
+    return switch (optimize) {
+        .debug, .safe => false,
+        .fast, .small => true,
+    };
 }

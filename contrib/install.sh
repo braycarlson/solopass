@@ -15,6 +15,7 @@ TIMEOUT_STALL_SECONDS=60
 TWINGATE_PATH="/usr/bin/twingate"
 TWINGATE_REPOSITORY_PATH="/etc/yum.repos.d/packages.twingate.com_rpm_.repo"
 TWINGATE_URL="https://binaries.twingate.com/client/linux/install.sh"
+UNIT_DIRECTORY="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 
 check_system() {
@@ -54,6 +55,11 @@ download() {
             --tries=1 \
             "$1"
     fi
+}
+
+enable_service() {
+    systemctl --user daemon-reload || fail "the user service manager did not reload"
+    systemctl --user enable solopass.service || fail "the user service could not be enabled"
 }
 
 fail() {
@@ -139,8 +145,15 @@ install_solopass() (
     touch "$DATA_DIRECTORY/icons/hicolor" \
         || fail "the icon theme in $DATA_DIRECTORY could not be refreshed"
 
+    install -D -m 644 \
+        "$work/share/systemd/user/solopass.service" \
+        "$UNIT_DIRECTORY/solopass.service" \
+        || fail "the user service could not be copied to $UNIT_DIRECTORY"
+
     echo "  binary   $BINARY_DIRECTORY/solopass"
+    echo "  service  $UNIT_DIRECTORY/solopass.service"
 )
+
 
 install_twingate() (
     work=$1
@@ -187,11 +200,12 @@ main() {
     fi
 
     install_solopass "$work"
+    enable_service
 
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
         start_solopass
     else
-        echo "solopass: installed; start $BINARY_DIRECTORY/solopass from your desktop session"
+        echo "solopass: installed; it starts in the tray at the next desktop login"
     fi
 }
 
@@ -208,8 +222,8 @@ retry() (
 
 start_solopass() (
     pkill -x -u "$(id -u)" solopass || [ "$?" -eq 1 ] || fail "the running solopass did not stop"
-    nohup "$BINARY_DIRECTORY/solopass" >/dev/null 2>&1 &
-    echo "solopass: started; turn on Start at login from its window"
+    systemctl --user restart solopass.service || fail "the user service did not start"
+    echo "solopass: started in the tray, and it starts there at each login"
 )
 
 main

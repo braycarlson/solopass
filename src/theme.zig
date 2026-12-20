@@ -1,51 +1,21 @@
 const std = @import("std");
 
-const dvui = @import("dvui");
+const ghost = @import("ghost");
 
 const assert = std.debug.assert;
 
-const Color = dvui.Color;
-const Font = dvui.Font;
-const Theme = dvui.Theme;
+const Color = ghost.Color;
+const ColorScheme = ghost.ColorScheme;
 
-pub const Colors = struct {
-    accent: Color,
-    border: Color,
-    control: Color,
-    control_border: Color,
-    control_hover: Color,
-    control_press: Color,
-    danger: Color,
-    danger_fill_hover: Color,
-    danger_fill_press: Color,
-    danger_strong: Color,
-    ink: Color,
-    page: Color,
-    palette_busy: Palette,
-    palette_connected: Palette,
-    palette_failure: Palette,
-    palette_idle: Palette,
-    palette_information: Palette,
-    palette_unknown: Palette,
-    primary: Color,
-    primary_hover: Color,
-    primary_press: Color,
-    scrim: Color,
-    surface: Color,
-    text: Color,
-    text_disabled: Color,
-    text_muted: Color,
-    text_soft: Color,
-    text_strong: Color,
-    track: Color,
-    track_hover: Color,
-    track_press: Color,
+pub const FontStorage = struct {
+    faces: [face_count_max][]const u8,
+    regular: [font_bytes_max]u8,
+    semibold: [font_bytes_max]u8,
 };
 
-pub const Palette = struct {
-    fill: Color,
-    ring: Color,
-    text: Color,
+pub const Fonts = struct {
+    faces: []const []const u8,
+    regular: []const u8,
 };
 
 pub const Scheme = enum {
@@ -53,239 +23,159 @@ pub const Scheme = enum {
     light,
 };
 
-const Tint = struct {
-    base: Color,
-    text: Color,
+const SystemFont = struct {
+    regular: []const u8,
+    semibold: ?[]const u8,
 };
 
-pub const amber_400 = Color.fromHex("#fbbf24");
-pub const amber_500 = Color.fromHex("#f59e0b");
-pub const amber_800 = Color.fromHex("#92400e");
-pub const emerald_400 = Color.fromHex("#34d399");
-pub const emerald_500 = Color.fromHex("#10b981");
-pub const emerald_700 = Color.fromHex("#047857");
-pub const indigo_300 = Color.fromHex("#8f9cff");
-pub const indigo_400 = Color.fromHex("#5262ea");
-pub const indigo_500 = Color.fromHex("#4353e6");
-pub const indigo_600 = Color.fromHex("#3646d4");
-pub const red_1 = Color.fromHex("#f66151");
-pub const red_3 = Color.fromHex("#e01b24");
-pub const red_4 = Color.fromHex("#c01c28");
-pub const red_5 = Color.fromHex("#a51d2d");
-pub const steel_10 = Color.fromHex("#16171c");
-pub const steel_12 = Color.fromHex("#1c1d23");
-pub const steel_14 = Color.fromHex("#1e2027");
-pub const steel_15 = Color.fromHex("#22242b");
-pub const steel_18 = Color.fromHex("#292b33");
-pub const steel_19 = Color.fromHex("#2c2e36");
-pub const steel_23 = Color.fromHex("#363841");
-pub const steel_28 = Color.fromHex("#41434d");
-pub const steel_32 = Color.fromHex("#4a4d57");
-pub const steel_38 = Color.fromHex("#5b5e69");
-pub const steel_39 = Color.fromHex("#5e606b");
-pub const steel_4 = Color.fromHex("#08090c");
-pub const steel_5 = Color.fromHex("#0a0b0e");
-pub const steel_57 = Color.fromHex("#8a8d98");
-pub const steel_60 = Color.fromHex("#91939f");
-pub const steel_68 = Color.fromHex("#a4a9b6");
-pub const steel_7 = Color.fromHex("#0f1014");
-pub const steel_75 = Color.fromHex("#b9bdc8");
-pub const steel_8 = Color.fromHex("#121318");
-pub const steel_82 = Color.fromHex("#cccdd6");
-pub const steel_83 = Color.fromHex("#cfd2da");
-pub const steel_85 = Color.fromHex("#d4d7de");
-pub const steel_89 = Color.fromHex("#dde0e7");
-pub const steel_91 = Color.fromHex("#e4e6eb");
-pub const steel_92 = Color.fromHex("#e8eaef");
-pub const steel_94 = Color.fromHex("#edeef2");
-pub const steel_96 = Color.fromHex("#f2f3f6");
-pub const steel_97 = Color.fromHex("#f5f6f8");
-pub const white = Color.white;
-pub const snap_to_pixels = true;
-pub const text_2xl = style(family_semibold, 17);
-pub const text_sm = style(family_regular, 10);
-pub const text_sm_medium = style(family_medium, 10);
-pub const text_xl = style(family_semibold, 14);
-pub const text_xs = style(family_regular, 9);
-pub const text_xs_medium = style(family_medium, 9);
+pub const font_bytes_max: u32 = 4 * 1024 * 1024;
+pub const font_medium = @embedFile("font_medium");
+pub const font_regular = @embedFile("font_regular");
+pub const font_semibold = @embedFile("font_semibold");
+pub const font_faces = [_][]const u8{ font_medium, font_semibold };
+pub const night = Color.rgb(0x18181b);
+pub const night_header = Color.rgb(0x1e1e22);
+pub const night_recess = Color.rgb(0x141417);
+pub const night_selected = Color.rgb(0x34343a);
+pub const night_surface = Color.rgb(0x222226);
+pub const night_surface_high = Color.rgb(0x2a2a2f);
+pub const night_surface_low = Color.rgb(0x1f1f23);
 
-const colors_dark: Colors = .{
-    .accent = indigo_300,
-    .border = steel_14,
-    .control = steel_10,
-    .control_border = steel_18,
-    .control_hover = steel_12,
-    .control_press = steel_15,
-    .danger = red_1,
-    .danger_fill_hover = steel_7.lerp(red_3, 0.12),
-    .danger_fill_press = steel_7.lerp(red_3, 0.2),
-    .danger_strong = red_1,
-    .ink = white,
-    .page = steel_4,
-    .palette_busy = tint(.{ .base = amber_500, .text = amber_400 }),
-    .palette_connected = tint(.{ .base = emerald_500, .text = emerald_400 }),
-    .palette_failure = tint(.{ .base = red_3, .text = red_1 }),
-    .palette_idle = tint(.{ .base = steel_60, .text = steel_60 }),
-    .palette_information = tint(.{ .base = emerald_500, .text = emerald_400 }),
-    .palette_unknown = tint(.{ .base = red_3, .text = red_1 }),
-    .primary = indigo_500,
-    .primary_hover = indigo_400,
-    .primary_press = indigo_600,
-    .scrim = .{ .r = steel_4.r, .g = steel_4.g, .b = steel_4.b, .a = 160 },
-    .surface = steel_7,
-    .text = steel_94,
-    .text_disabled = steel_39,
-    .text_muted = steel_60,
-    .text_soft = steel_82,
-    .text_strong = white,
-    .track = steel_19,
-    .track_hover = steel_23,
-    .track_press = steel_28,
+pub const palette_overrides: ghost.PaletteSchemes = .{
+    .dark = .{
+        .base = night_recess,
+        .header = night_header,
+        .surface = night_surface,
+        .surface_high = night_surface_high,
+        .surface_inverse = night_selected,
+        .surface_low = night_surface_low,
+        .tooltip = night_header,
+        .window = night,
+    },
 };
 
-const colors_light: Colors = .{
-    .accent = indigo_600,
-    .border = steel_91,
-    .control = steel_96,
-    .control_border = steel_85,
-    .control_hover = steel_92,
-    .control_press = steel_89,
-    .danger = red_4,
-    .danger_fill_hover = white.lerp(red_3, 0.12),
-    .danger_fill_press = white.lerp(red_3, 0.2),
-    .danger_strong = red_5,
-    .ink = steel_5,
-    .page = steel_97,
-    .palette_busy = tint(.{ .base = amber_500, .text = amber_800 }),
-    .palette_connected = tint(.{ .base = emerald_500, .text = emerald_700 }),
-    .palette_failure = tint(.{ .base = red_3, .text = red_5 }),
-    .palette_idle = tint(.{ .base = steel_60, .text = steel_32 }),
-    .palette_information = tint(.{ .base = emerald_500, .text = emerald_700 }),
-    .palette_unknown = tint(.{ .base = red_3, .text = red_4 }),
-    .primary = indigo_500,
-    .primary_hover = indigo_400,
-    .primary_press = indigo_600,
-    .scrim = .{ .r = steel_5.r, .g = steel_5.g, .b = steel_5.b, .a = 102 },
-    .surface = white,
-    .text = steel_8,
-    .text_disabled = steel_57,
-    .text_muted = steel_38,
-    .text_soft = steel_18,
-    .text_strong = steel_5,
-    .track = steel_83,
-    .track_hover = steel_75,
-    .track_press = steel_68,
+const face_count_max: u32 = 1;
+
+const system_fonts = [_]SystemFont{
+    .{ .regular = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/TTF/DejaVuSans.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", .semibold = null },
 };
 
-const family_medium = "Geist Medium";
-const family_regular = "Geist";
-const family_semibold = "Geist SemiBold";
-const theme_name_prefix = "Solopass";
+pub const stylesheet_source =
+    \\label.brand { font-size: 18px; font-weight: 600; }
+    \\label.display { font-size: 18px; font-weight: 600; }
+    \\label.overline { color: palette(placeholder-text); font-size: 13px; font-weight: 600; }
+    \\label.section { color: palette(placeholder-text); font-size: 13px; font-weight: 600; }
+    \\label.caption { color: palette(placeholder-text); font-size: 13px; }
+    \\label.caption-md { color: palette(placeholder-text); font-size: 14px; }
+    \\label.entry { color: palette(placeholder-text); font-size: 13px; }
+    \\box.banner-failure { background-color: #f6dbdd; border: 1px solid #ecb4b8; border-radius: 6px; }
+    \\box.banner-info { background-color: #dceee6; border: 1px solid #b5dccb; border-radius: 6px; }
+    \\label.banner-failure { color: #9e1319; font-size: 14px; }
+    \\label.banner-info { color: #1b714a; font-size: 14px; }
+    \\button.banner-failure { color: #9e1319; }
+    \\button.banner-info { color: #1b714a; }
+    \\@media (prefers-color-scheme: dark) {
+    \\    box.banner-failure { background-color: #3d2126; border: 1px solid #6b2931; }
+    \\    box.banner-info { background-color: #23342f; border: 1px solid #2b5a46; }
+    \\    label.banner-failure { color: #f08a8f; }
+    \\    label.banner-info { color: #7cd4aa; }
+    \\    button.banner-failure { color: #f08a8f; }
+    \\    button.banner-info { color: #7cd4aa; }
+    \\}
+;
 
-const fonts: []const Font.Source = &.{
-    .{ .family = Font.array(family_medium), .bytes = @embedFile("font_medium") },
-    .{ .family = Font.array(family_regular), .bytes = @embedFile("font_regular") },
-    .{ .family = Font.array(family_semibold), .bytes = @embedFile("font_semibold") },
-};
+pub const sheet_capacity = ghost.stylesheet.Capacity.of(
+    stylesheet_source,
+    .rules,
+) catch |err| @compileError(@errorName(err));
+
+pub const Sheet = ghost.StylesheetType(sheet_capacity);
 
 comptime {
-    assert(fonts.len == 3);
-    assert(text_xs.size < text_sm.size);
-    assert(text_sm.size < text_xl.size);
-    assert(text_xl.size < text_2xl.size);
-    assert(colors_light.scrim.a < colors_dark.scrim.a);
+    assert(font_regular.len > 0);
+    assert(font_medium.len > 0);
+    assert(font_semibold.len > 0);
+    assert(stylesheet_source.len > 0);
 }
 
-pub fn colors_of(scheme: Scheme) *const Colors {
-    const result = switch (scheme) {
-        .dark => &colors_dark,
-        .light => &colors_light,
+pub fn color_scheme_of(scheme: Scheme) ColorScheme {
+    assert(@backingInt(scheme) <= @backingInt(Scheme.light));
+
+    const result: ColorScheme = switch (scheme) {
+        .dark => .dark,
+        .light => .light,
     };
 
-    assert(result.page.a == 255);
-    assert(result.surface.a == 255);
+    assert(scheme_of(result) == scheme);
 
     return result;
 }
 
-pub fn scheme_of(theme: *const Theme) Scheme {
-    assert(std.mem.startsWith(u8, theme.name, theme_name_prefix));
+pub fn fonts_load(io: std.Io, storage: *FontStorage) Fonts {
+    assert(storage.regular.len == font_bytes_max);
+    assert(storage.semibold.len == font_bytes_max);
 
-    return if (theme.dark) .dark else .light;
+    for (system_fonts) |candidate| {
+        const regular = font_read(io, candidate.regular, &storage.regular) orelse continue;
+
+        if (candidate.semibold) |path| {
+            if (font_read(io, path, &storage.semibold)) |semibold| {
+                storage.faces[0] = semibold;
+
+                return .{ .faces = storage.faces[0..1], .regular = regular };
+            }
+        }
+
+        return .{ .faces = &.{}, .regular = regular };
+    }
+
+    return .{ .faces = &font_faces, .regular = font_regular };
 }
 
-pub fn theme_of(scheme: Scheme) Theme {
-    const colors = colors_of(scheme);
+pub fn scheme_of(scheme: ColorScheme) Scheme {
+    assert(@backingInt(scheme) <= @backingInt(ColorScheme.dark));
 
-    const result: Theme = .{
-        .name = switch (scheme) {
-            .dark => theme_name_prefix ++ " Dark",
-            .light => theme_name_prefix ++ " Light",
-        },
-        .dark = scheme == .dark,
-        .embedded_fonts = fonts,
-        .font_body = text_sm,
-        .font_heading = text_sm_medium,
-        .font_title = text_xl,
-        .font_mono = text_sm,
-        .focus = colors.accent,
-        .text_select = colors.primary.opacity(0.4),
-        .fill = colors.surface,
-        .fill_hover = colors.control,
-        .fill_press = colors.control_hover,
-        .text = colors.text,
-        .border = colors.border,
-        .corner = .round(8),
-        .control = .{
-            .fill = colors.control,
-            .fill_hover = colors.control_hover,
-            .fill_press = colors.control_press,
-            .text = colors.text,
-            .border = colors.control_border,
-        },
-        .window = .{ .fill = colors.page, .text = colors.text, .border = colors.border },
-        .highlight = .{
-            .fill = colors.primary,
-            .fill_hover = colors.primary_hover,
-            .fill_press = colors.primary_press,
-            .text = white,
-            .border = colors.primary,
-        },
-        .err = .{
-            .fill = red_4,
-            .fill_hover = red_3,
-            .fill_press = red_5,
-            .text = white,
-            .border = red_4,
-        },
+    const result: Scheme = switch (scheme) {
+        .dark => .dark,
+        .light => .light,
     };
 
-    assert(scheme_of(&result) == scheme);
+    assert(@backingInt(result) <= @backingInt(Scheme.light));
 
     return result;
 }
 
-fn style(family: []const u8, size: f32) Font {
-    assert(family.len > 0);
-    assert(size > 0);
-    assert(@floor(size) == size);
+pub fn sheet_parse(sheet: *Sheet) void {
+    assert(stylesheet_source.len > 0);
+    assert(sheet_capacity.rules_max > 0);
 
-    return .find(.{ .family = family, .size = size });
-}
-
-fn tint(colors: Tint) Palette {
-    assert(colors.base.a > 0);
-    assert(colors.text.a > 0);
-
-    const result: Palette = .{
-        .fill = colors.base.opacity(0.1),
-        .ring = colors.base.opacity(0.25),
-        .text = colors.text,
+    sheet.parse(stylesheet_source, .rules) catch |err| {
+        std.debug.panic("the native stylesheet did not parse: {t}", .{err});
     };
 
-    assert(result.fill.a < result.ring.a);
+    assert(sheet.base.counts.rules > 0);
+    assert(sheet.base.counts.rules <= sheet_capacity.rules_max);
+}
 
-    return result;
+fn font_read(io: std.Io, path: []const u8, buffer: []u8) ?[]const u8 {
+    assert(path.len > 0);
+    assert(buffer.len == font_bytes_max);
+
+    const bytes = std.Io.Dir.cwd().readFile(io, path, buffer) catch return null;
+
+    if (bytes.len == 0) return null;
+
+    assert(bytes.len <= buffer.len);
+
+    return bytes;
 }
 
 const testing = std.testing;
@@ -295,62 +185,38 @@ const Pair = struct {
     foreground: Color,
 };
 
-const contrast_max: f64 = 21;
-const fade_step_count: u32 = 64;
-const luminance_weights = [3]f64{ 0.2126, 0.7152, 0.0722 };
-
 fn contrast(pair: Pair) f64 {
-    assert(pair.background.a == 255);
-    assert(pair.foreground.a > 0);
+    assert(pair.background.alpha == 255);
+    assert(pair.foreground.alpha > 0);
 
-    const top = luminance(blend(pair));
+    const shown = pair.foreground.over(&pair.background);
+    const top = luminance(shown);
     const bottom = luminance(pair.background);
-    const light = @max(top, bottom);
-    const dark = @min(top, bottom);
-    const result = (light + 0.05) / (dark + 0.05);
+    const result = (@max(top, bottom) + 0.05) / (@min(top, bottom) + 0.05);
 
     assert(result >= 1);
-    assert(result <= contrast_max);
-
-    return result;
-}
-
-fn blend(pair: Pair) Color {
-    assert(pair.background.a == 255);
-    assert(pair.foreground.a > 0);
-
-    const alpha = @as(f64, @floatFromInt(pair.foreground.a)) / 255.0;
-    const above = [3]u8{ pair.foreground.r, pair.foreground.g, pair.foreground.b };
-    const below = [3]u8{ pair.background.r, pair.background.g, pair.background.b };
-
-    var channels: [3]u8 = undefined;
-
-    for (above, below, &channels) |top, bottom, *blended| {
-        const value = (@as(f64, @floatFromInt(top)) * alpha) +
-            (@as(f64, @floatFromInt(bottom)) * (1.0 - alpha));
-
-        blended.* = @intFromFloat(@round(value));
-
-        assert(blended.* >= @min(top, bottom));
-        assert(blended.* <= @max(top, bottom));
-    }
-
-    const result: Color = .{ .r = channels[0], .g = channels[1], .b = channels[2], .a = 255 };
-
-    if (pair.foreground.a == 255) assert(std.meta.eql(result, pair.foreground));
+    assert(result <= 21);
 
     return result;
 }
 
 fn luminance(color: Color) f64 {
-    assert(color.a == 255);
+    assert(color.alpha == 255);
 
-    const values = [3]u8{ color.r, color.g, color.b };
-
+    const weights = [3]f64{ 0.2126, 0.7152, 0.0722 };
+    const values = [3]u8{ color.red, color.green, color.blue };
     var result: f64 = 0;
 
-    for (luminance_weights, values) |weight, value| {
-        result += weight * channel(@as(f64, @floatFromInt(value)) / 255.0);
+    for (weights, values) |weight, value| {
+        const ratio = @as(f64, @floatFromInt(value)) / 255;
+
+        const linear = if (ratio <= 0.03928) ratio / 12.92 else std.math.pow(
+            f64,
+            (ratio + 0.055) / 1.055,
+            2.4,
+        );
+
+        result += weight * linear;
     }
 
     assert(result >= 0);
@@ -359,206 +225,60 @@ fn luminance(color: Color) f64 {
     return result;
 }
 
-fn channel(ratio: f64) f64 {
-    assert(ratio >= 0);
-    assert(ratio <= 1);
+test "the contrast measure gives 21 for black on white and 1 for a colour on itself" {
+    try testing.expectApproxEqAbs(
+        @as(f64, 21),
+        contrast(.{ .background = Color.white, .foreground = Color.black }),
+        0.01,
+    );
 
-    const result = if (ratio <= 0.03928)
-        ratio / 12.92
-    else
-        std.math.pow(f64, (ratio + 0.055) / 1.055, 2.4);
-
-    assert(result >= 0);
-    assert(result <= ratio);
-
-    return result;
+    try testing.expectApproxEqAbs(
+        @as(f64, 1),
+        contrast(.{ .background = night, .foreground = night }),
+        0.0001,
+    );
 }
 
-fn fade_stays_within(fade: Pair) bool {
-    assert(fade.background.a == 255);
-    assert(fade.foreground.a > 0);
+test "the dark palette keeps captions legible and lifts each card off the page" {
+    const caption = Color.white.faded(128);
 
-    const settled = blend(fade);
+    const pairs = [_]Pair{
+        .{ .background = night, .foreground = caption },
+        .{ .background = night_header, .foreground = caption },
+        .{ .background = night_recess, .foreground = caption },
+        .{ .background = night_surface, .foreground = caption },
+        .{ .background = night_surface_high, .foreground = caption },
+        .{ .background = night_selected, .foreground = Color.white },
+    };
 
-    for (0..fade_step_count + 1) |step| {
-        const amount = @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(fade_step_count));
-        const frame = fade.background.lerp(fade.foreground, amount);
-        const shown = blend(.{ .background = fade.background, .foreground = frame });
-
-        for (rgb(shown), rgb(fade.background), rgb(settled)) |value, start, end| {
-            if (value < @min(start, end)) return false;
-            if (value > @max(start, end)) return false;
-        }
+    for (pairs) |pair| {
+        try testing.expect(contrast(pair) >= 4.5);
     }
 
-    return true;
+    try testing.expect(luminance(night_recess) < luminance(night));
+    try testing.expect(luminance(night) < luminance(night_surface));
+    try testing.expect(luminance(night_surface) < luminance(night_surface_high));
 }
 
-fn rgb(color: Color) [3]u8 {
-    assert(color.a == 255);
-
-    return .{ color.r, color.g, color.b };
-}
-
-test Colors {
-    try testing.expect(colors_of(.dark).ink.r > colors_of(.light).ink.r);
-}
-
-test Palette {
-    const palette = colors_of(.light).palette_failure;
-
-    try testing.expect(palette.fill.a < palette.ring.a);
-    try testing.expect(palette.ring.a < palette.text.a);
-}
-
-test Scheme {
-    try testing.expect(colors_of(.dark) != colors_of(.light));
-}
-
-test colors_of {
-    try testing.expect(colors_of(.dark).page.r < colors_of(.light).page.r);
-}
-
-test scheme_of {
-    try testing.expectEqual(Scheme.light, scheme_of(&theme_of(.light)));
-}
-
-test theme_of {
-    try testing.expect(theme_of(.dark).dark);
-}
-
-test "each scheme maps to a theme as dark as its page and back to itself" {
+test "scheme conversions round-trip between app and ghost" {
     for (std.enums.values(Scheme)) |scheme| {
-        const colors = colors_of(scheme);
-        const built = theme_of(scheme);
-        const darker = luminance(colors.page) < luminance(colors.text);
-
-        try testing.expectEqual(scheme, scheme_of(&built));
-        try testing.expectEqual(darker, built.dark);
-        try testing.expect(std.meta.eql(colors.page, built.window.fill.?));
-        try testing.expect(std.meta.eql(colors.surface, built.fill));
+        try testing.expectEqual(scheme, scheme_of(color_scheme_of(scheme)));
     }
 }
 
-test "the reference contrast of black on white is 21" {
-    const reference: Pair = .{ .background = Color.white, .foreground = Color.black };
-    const flat: Pair = .{ .background = steel_7, .foreground = steel_7 };
+test "the native stylesheet parses into its compile-time capacity" {
+    var sheet: Sheet = undefined;
 
-    try testing.expectApproxEqAbs(@as(f64, 21.0), contrast(reference), 0.01);
-    try testing.expectApproxEqAbs(@as(f64, 1.0), contrast(flat), 0.0001);
+    sheet_parse(&sheet);
+
+    try testing.expect(sheet.base.counts.rules > 0);
 }
 
-test "the contrast helpers agree with the sRGB reference values" {
-    const veil: Color = .{ .r = 255, .g = 255, .b = 255, .a = 51 };
-    const veiled = blend(.{ .background = Color.black, .foreground = veil });
+test "fonts_load always yields a non-empty regular font" {
+    const storage = try testing.allocator.create(FontStorage);
+    defer testing.allocator.destroy(storage);
 
-    try testing.expectApproxEqAbs(@as(f64, 0.2140), channel(0.5), 0.0001);
-    try testing.expectEqual(@as(f64, 1), luminance(Color.white));
-    try testing.expectEqual(@as(f64, 0), luminance(Color.black));
-    try testing.expect(std.meta.eql(Color{ .r = 51, .g = 51, .b = 51, .a = 255 }, veiled));
-}
+    const loaded = fonts_load(testing.io, storage);
 
-test "each text colour meets WCAG AA on the surface it sits on" {
-    const ratio_min: f64 = 4.5;
-
-    for (std.enums.values(Scheme)) |scheme| {
-        const colors = colors_of(scheme);
-
-        const pairs = [_]Pair{
-            .{ .background = colors.page, .foreground = colors.text_strong },
-            .{ .background = colors.surface, .foreground = colors.text_strong },
-            .{ .background = colors.surface, .foreground = colors.text },
-            .{ .background = colors.page, .foreground = colors.text_soft },
-            .{ .background = colors.surface, .foreground = colors.text_muted },
-            .{ .background = colors.page, .foreground = colors.text_muted },
-            .{ .background = colors.primary, .foreground = white },
-            .{ .background = colors.primary_hover, .foreground = white },
-            .{ .background = colors.primary_press, .foreground = white },
-            .{ .background = colors.control, .foreground = colors.text },
-            .{ .background = colors.surface, .foreground = colors.danger },
-            .{ .background = colors.page, .foreground = colors.danger_strong },
-            .{ .background = colors.page, .foreground = colors.palette_connected.text },
-            .{ .background = colors.page, .foreground = colors.palette_busy.text },
-            .{ .background = colors.page, .foreground = colors.accent },
-            .{ .background = colors.surface, .foreground = colors.accent },
-        };
-
-        for (pairs) |pair| {
-            try testing.expect(contrast(pair) >= ratio_min);
-        }
-    }
-}
-
-test "each palette keeps its text legible on its own tint over the page" {
-    const ratio_min: f64 = 4.5;
-
-    for (std.enums.values(Scheme)) |scheme| {
-        const colors = colors_of(scheme);
-
-        const palettes = [_]Palette{
-            colors.palette_busy,
-            colors.palette_connected,
-            colors.palette_failure,
-            colors.palette_idle,
-            colors.palette_information,
-            colors.palette_unknown,
-        };
-
-        for (palettes) |palette| {
-            const fill = blend(.{ .background = colors.page, .foreground = palette.fill });
-            const pair: Pair = .{ .background = fill, .foreground = palette.text };
-
-            try testing.expect(contrast(pair) >= ratio_min);
-        }
-    }
-}
-
-test "each hover and press fill fades without passing the colour it settles on" {
-    for (std.enums.values(Scheme)) |scheme| {
-        const colors = colors_of(scheme);
-
-        const fades = [_]Pair{
-            .{ .background = colors.control, .foreground = colors.control_hover },
-            .{ .background = colors.control, .foreground = colors.control_press },
-            .{ .background = colors.surface, .foreground = colors.danger_fill_hover },
-            .{ .background = colors.surface, .foreground = colors.danger_fill_press },
-            .{ .background = colors.primary, .foreground = colors.primary_hover },
-            .{ .background = colors.primary, .foreground = colors.primary_press },
-            .{ .background = colors.track, .foreground = colors.track_hover },
-            .{ .background = colors.track, .foreground = colors.track_press },
-        };
-
-        for (fades) |fade| {
-            try testing.expect(fade_stays_within(fade));
-        }
-
-        const translucent = red_3.opacity(0.12);
-        const flashing: Pair = .{ .background = colors.surface, .foreground = translucent };
-
-        try testing.expect(!fade_stays_within(flashing));
-    }
-}
-
-test "the muted label of a disabled button stays legible on each surface it sits on" {
-    const legible: f64 = 3.0;
-
-    for (std.enums.values(Scheme)) |scheme| {
-        const colors = colors_of(scheme);
-
-        const pairs = [_]Pair{
-            .{ .background = colors.page, .foreground = colors.text_disabled },
-            .{ .background = colors.surface, .foreground = colors.text_disabled },
-        };
-
-        for (pairs) |pair| {
-            try testing.expect(contrast(pair) >= legible);
-        }
-    }
-}
-
-test "each embedded font is a TrueType file" {
-    for (fonts) |source| {
-        try testing.expect(source.bytes.len > 1024);
-        try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0 }, source.bytes[0..4]);
-    }
+    try testing.expect(loaded.regular.len > 0);
 }

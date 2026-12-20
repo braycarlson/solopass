@@ -5,6 +5,7 @@ bin := home_directory() / ".local/bin"
 data := env("XDG_DATA_HOME", home_directory() / ".local/share")
 executable := justfile_directory() / "zig-out/bin/solopass"
 release := justfile_directory() / "zig-out/release"
+units := env("XDG_CONFIG_HOME", home_directory() / ".config") / "systemd/user"
 
 [doc('Redraw the brand asset pack, the application icon, and the tray pixmaps')]
 brand:
@@ -27,15 +28,20 @@ ci:
 fmt:
     zig fmt build.zig src
 
-[doc('Rebuild the Geist fonts with the kern table stb_truetype reads')]
+[doc('Rebuild the Atkinson Hyperlegible Next fonts with the kern table stb_truetype reads')]
 fonts:
     uv run --no-project --with fonttools==4.68.0 --with uharfbuzz==0.57.0 python3 -I tools/fonts.py
 
-[doc('Build a release and install the program, its desktop entry, icons, licenses, and polkit rule')]
+[doc('Build a release, install it with its polkit rule and user service, and restart the service')]
+[linux]
 install:
-    zig build --release=safe --prefix '{{ release }}'
+    zig build --release=fast -Dstrip=true --prefix '{{ release }}'
+    sudo install -D -m 644 \
+        '{{ release }}/share/polkit-1/rules.d/50-solopass.rules' \
+        /etc/polkit-1/rules.d/50-solopass.rules
     install -D -m 755 '{{ release }}/bin/solopass' '{{ bin }}/solopass.new'
     mv -f '{{ bin }}/solopass.new' '{{ bin }}/solopass'
+    install -D -m 644 contrib/solopass.service '{{ units }}/solopass.service'
     mkdir -p '{{ data }}'
     cp -R \
         '{{ release }}/share/applications' \
@@ -43,9 +49,11 @@ install:
         '{{ release }}/share/licenses' \
         '{{ data }}/'
     touch '{{ data }}/icons/hicolor'
-    sudo install -D -m 644 \
-        '{{ release }}/share/polkit-1/rules.d/50-solopass.rules' \
-        /etc/polkit-1/rules.d/50-solopass.rules
+    systemctl --user daemon-reload
+    systemctl --user enable solopass.service
+    systemctl --user restart solopass.service
+    sleep 2
+    systemctl --user is-active solopass.service
 
 [doc('Lint build.zig, every source file, and the tools with tigerstyle-lsp')]
 lint:
@@ -65,8 +73,9 @@ register:
     sed 's|^Exec=.*|Exec="{{ executable }}"|' contrib/solopass.desktop \
         >'{{ data }}/applications/solopass.desktop'
 
-[doc('Build, register, and run the application')]
+[doc('Build, register, and run the application in the tray in place of the installed service')]
 run: register
+    -systemctl --user stop solopass.service
     zig build run
 
 [doc('Render the window states to PNG images in zig-out/snapshots')]

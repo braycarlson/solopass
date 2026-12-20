@@ -61,6 +61,7 @@ pub const Snapshot = struct {
     };
 
     pub const accounts_bytes_max: u32 = 8 * 1024;
+    pub const label_locked = "Sign-in needed";
     pub const message_bytes_max: u32 = 1024;
     pub const resources_bytes_max: u32 = 64 * 1024;
 
@@ -114,7 +115,7 @@ pub const Snapshot = struct {
 
     pub fn label(snapshot: *const Snapshot) []const u8 {
         if (snapshot.sign_in_url() != null) return Status.authenticating.label();
-        if (snapshot.needs_sign_in()) return label_locked;
+        if (snapshot.needs_sign_in()) return Snapshot.label_locked;
 
         return snapshot.status.label();
     }
@@ -173,8 +174,6 @@ pub const Snapshot = struct {
         return std.mem.eql(u8, snapshot.detail.slice(), detail);
     }
 };
-
-const label_locked = "Sign-in needed";
 
 comptime {
     assert(Snapshot.accounts_bytes_max <= Twingate.output_bytes_max);

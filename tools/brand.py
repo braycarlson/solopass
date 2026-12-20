@@ -55,7 +55,7 @@ REFERENCE_SIZE = 512
 STACK_DISC_DIAMETER = 1600
 STACK_GAP = 320
 SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
-TRAY = (('busy', '#F59E0B'), ('connected', '#10B981'), ('disconnected', '#71717A'))
+TRAY = (('busy', '#E9B04A'), ('connected', '#4CC38A'), ('disconnected', '#797B80'))
 TRAY_SIZE = 32
 WORDMARK_BASELINE_Y = 710
 WORDMARK_MEANLINE_Y = 178
@@ -511,7 +511,7 @@ def icon_validate(path: Path, *, glyph: Glyph, magick: str, paint: Paint, size: 
 
     corner, center, pixel = fields
     scale = CANVAS_SIZE / size
-    expected = paint_at(paint, x=(middle + 0.5) * scale, y=(probe_y + 0.5) * scale)
+    expected = paint_at(paint, left=(middle + 0.5) * scale, top=(probe_y + 0.5) * scale)
 
     if float(corner) != 0:
         message = f'{path.name} has corner alpha {corner}, so its ground is not transparent.'
@@ -709,26 +709,26 @@ def pack_write(members: list[Path]) -> None:
     with zipfile.ZipFile(PACK, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in ordered:
             data = path.read_bytes()
-            info = zipfile.ZipInfo(path.name, date_time=PACK_DATE)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
+            member = zipfile.ZipInfo(path.name, date_time=PACK_DATE)
+            member.compress_type = zipfile.ZIP_DEFLATED
+            member.external_attr = 0o644 << 16
 
-            archive.writestr(info, data)
+            archive.writestr(member, data)
 
     pack_validate(ordered)
 
 
-def paint_at(paint: Paint, *, x: float, y: float) -> tuple[int, ...]:
-    if not 0 <= x <= CANVAS_SIZE:
-        message = f'A paint is read inside the canvas, not at x {x}.'
+def paint_at(paint: Paint, *, left: float, top: float) -> tuple[int, ...]:
+    if not 0 <= left <= CANVAS_SIZE:
+        message = f'A paint is read inside the canvas, not {left} from its left edge.'
         raise ValueError(message)
 
-    if not 0 <= y <= CANVAS_SIZE:
-        message = f'A paint is read inside the canvas, not at y {y}.'
+    if not 0 <= top <= CANVAS_SIZE:
+        message = f'A paint is read inside the canvas, not {top} from its top edge.'
         raise ValueError(message)
 
     near = DISC_CENTER - DISC_RADIUS
-    amount = min(max(((x - near) + (y - near)) / (4 * DISC_RADIUS), 0), 1)
+    amount = min(max(((left - near) + (top - near)) / (4 * DISC_RADIUS), 0), 1)
     start = color_channels(paint.start)
     end = color_channels(paint.end)
 
@@ -1188,7 +1188,7 @@ def svg_validate(markup: str) -> None:
         message = f'An SVG document paints with ids it never defines: {sorted(missing)}.'
         raise ValueError(message)
 
-    view_box_read(markup)
+    _ = view_box_read(markup)
 
 
 def vector_plan(glyphs: dict[str, Glyph], wordmark: Wordmark) -> dict[Path, str]:

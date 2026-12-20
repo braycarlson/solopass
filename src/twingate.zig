@@ -6,13 +6,14 @@ const assert = std.debug.assert;
 
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
+const File = std.Io.File;
 
 pub const Twingate = struct {
+    capture: Capture,
     io: std.Io,
     output: [output_bytes_max]u8,
     paths: Paths,
     quiet: Environ.Map,
-    scratch: [scratch_bytes_max]u8,
 
     pub const Paths = struct {
         journalctl: []const u8,
@@ -200,7 +201,6 @@ pub const Twingate = struct {
     pub const journal_bytes_max: u32 = 32 * 1024;
     pub const output_bytes_max: u32 = 64 * 1024;
     pub const resource_bytes_max: u32 = 255;
-    pub const scratch_bytes_max: u32 = 4 * output_bytes_max;
 
     pub fn init(
         twingate: *Twingate,
@@ -222,13 +222,9 @@ pub const Twingate = struct {
         assert(quiet.count() >= parent.count());
         assert(quiet.count() <= parent.count() + 1);
 
-        twingate.* = .{
-            .io = io,
-            .output = undefined,
-            .paths = paths.*,
-            .quiet = quiet,
-            .scratch = undefined,
-        };
+        twingate.io = io;
+        twingate.paths = paths.*;
+        twingate.quiet = quiet;
 
         assert(twingate.paths.journalctl.len == paths.journalctl.len);
         assert(twingate.paths.notifier.len == paths.notifier.len);
@@ -275,12 +271,10 @@ pub const Twingate = struct {
         if (request == .authenticate) assert(is_resource(request.authenticate));
         if (request == .switch_account) assert(is_account(request.switch_account));
 
-        var fixed_buffer = std.heap.FixedBufferAllocator.init(&twingate.scratch);
-
         const program = request.program();
         const spawned = if (request.is_privileged()) "pkexec" else program;
 
-        const ran = twingate.run_child(fixed_buffer.allocator(), request) catch |err| switch (err) {
+        const ran = twingate.run_child(request) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.FileNotFound => {
                 return twingate.report(.missing, "{s} is not installed.", .{spawned});
@@ -349,11 +343,7 @@ pub const Twingate = struct {
         return .{ .outcome = outcome, .text = trimmed };
     }
 
-    fn run_child(
-        twingate: *Twingate,
-        gpa: Allocator,
-        request: Request,
-    ) !std.process.RunResult {
+    fn run_child(twingate: *Twingate, request: Request) !std.process.RunResult {
         if (request == .switch_account) assert(is_account(request.switch_account));
 
         var buffer: [argument_count_max][]const u8 = undefined;
@@ -392,8 +382,148 @@ pub const Twingate = struct {
             .duration = .{ .clock = .awake, .raw = .fromSeconds(seconds) },
         };
 
-        return collect(gpa, io, &child, timeout, limit);
+        return collect(&twingate.capture, io, &child, timeout, limit);
     }
+};
+
+const Capture = struct {
+    batch: std.Io.Batch,
+    failure: ?Read.UnendingError,
+    files: [stream_count]File,
+    lengths: [stream_count]u32,
+    open: [stream_count]bool,
+    stderr_bytes: [capture_bytes_max]u8,
+    stdout_bytes: [capture_bytes_max]u8,
+    storage: [stream_count]std.Io.Operation.Storage,
+    vectors: [stream_count][1][]u8,
+
+    const Read = std.Io.Operation.FileReadStreaming;
+
+    const Streams = struct {
+        stderr: File,
+        stdout: File,
+    };
+
+    fn start(capture: *Capture, streams: Streams) void {
+        assert(streams.stdout.handle != streams.stderr.handle);
+
+        capture.batch = .init(&capture.storage);
+        capture.failure = null;
+        capture.files = .{ streams.stdout, streams.stderr };
+        capture.lengths = @splat(0);
+        capture.open = @splat(true);
+        capture.submit(.stdout);
+        capture.submit(.stderr);
+
+        assert(capture.length(.stdout) == 0);
+        assert(capture.length(.stderr) == 0);
+    }
+
+    fn fill(capture: *Capture, io: std.Io, deadline: std.Io.Timeout) !bool {
+        assert(deadline != .none);
+
+        if (!capture.open[0]) {
+            if (!capture.open[1]) return false;
+        }
+
+        try capture.batch.awaitConcurrent(io, deadline);
+
+        var count: u32 = 0;
+
+        while (capture.batch.next()) |completion| : (count += 1) {
+            assert(count < stream_count);
+            assert(capture.open[completion.index]);
+
+            const stream: Stream = @fromBackingInt(completion.index);
+
+            const received = completion.result.file_read_streaming catch |err| {
+                capture.close(stream, err);
+
+                continue;
+            };
+
+            capture.receive(stream, @intCast(received));
+        }
+
+        return true;
+    }
+
+    fn close(capture: *Capture, stream: Stream, err: Read.Error) void {
+        assert(capture.open[@backingInt(stream)]);
+
+        capture.open[@backingInt(stream)] = false;
+
+        switch (err) {
+            error.EndOfStream => {},
+            else => |failure| capture.failure = capture.failure orelse failure,
+        }
+
+        assert(!capture.open[@backingInt(stream)]);
+    }
+
+    fn length(capture: *const Capture, stream: Stream) u32 {
+        const result = capture.lengths[@backingInt(stream)];
+
+        assert(result <= capture_bytes_max);
+
+        return result;
+    }
+
+    fn receive(capture: *Capture, stream: Stream, count: u32) void {
+        const index = @backingInt(stream);
+
+        assert(count > 0);
+        assert(count <= capture_bytes_max - capture.lengths[index]);
+
+        capture.lengths[index] += count;
+
+        if (capture.lengths[index] == capture_bytes_max) {
+            capture.open[index] = false;
+
+            return;
+        }
+
+        capture.submit(stream);
+    }
+
+    fn submit(capture: *Capture, stream: Stream) void {
+        const index = @backingInt(stream);
+        const bytes = capture.buffer(stream);
+
+        assert(capture.open[index]);
+        assert(capture.lengths[index] < bytes.len);
+
+        capture.vectors[index] = .{bytes[capture.lengths[index]..]};
+
+        const read: Read = .{ .file = capture.files[index], .data = &capture.vectors[index] };
+
+        capture.batch.addAt(index, .{ .file_read_streaming = read });
+    }
+
+    fn text(capture: *Capture, stream: Stream) []u8 {
+        const bytes = capture.buffer(stream);
+        const result = bytes[0..capture.length(stream)];
+
+        assert(result.len <= capture_bytes_max);
+
+        return result;
+    }
+
+    fn buffer(capture: *Capture, stream: Stream) *[capture_bytes_max]u8 {
+        const result = switch (stream) {
+            .stderr => &capture.stderr_bytes,
+            .stdout => &capture.stdout_bytes,
+        };
+
+        assert(result.len == capture_bytes_max);
+
+        return result;
+    }
+};
+
+const Stream = enum(u32) {
+    stdout = 0,
+    stderr = 1,
 };
 
 const Limit = struct {
@@ -411,11 +541,12 @@ const confirmation_answer = "y\n";
 const confirmation_prompt = "[y/N]:";
 const exit_dismissed: u8 = 126;
 const exit_unauthorized: u8 = 127;
-const fill_count_max: u32 = 2 * Twingate.output_bytes_max + 4;
+const capture_bytes_max: u32 = Twingate.output_bytes_max + 1;
+const fill_count_max: u32 = 2 * capture_bytes_max + stream_count;
 const journal_line_count_max: u32 = 300;
 const log_level_key = "LOG_LEVEL";
 const log_level_off = "off";
-const reserve_bytes: u32 = 64;
+const stream_count: u32 = std.enums.values(Stream).len;
 const timeout_authenticate_seconds: i64 = 3;
 const timeout_privileged_seconds: i64 = 180;
 const timeout_unprivileged_seconds: i64 = 20;
@@ -429,13 +560,13 @@ const journal_flags = [_][]const u8{
 };
 
 comptime {
-    assert(Twingate.scratch_bytes_max > 2 * Twingate.output_bytes_max);
+    assert(stream_count == 2);
+    assert(capture_bytes_max > Twingate.output_bytes_max);
     assert(Twingate.journal_bytes_max < Twingate.output_bytes_max);
     assert(journal_flags.len < Twingate.argument_count_max);
     assert(timeout_privileged_seconds > timeout_unprivileged_seconds);
     assert(timeout_unprivileged_seconds > timeout_authenticate_seconds);
     assert(std.mem.endsWith(u8, confirmation_answer, "\n"));
-    assert(reserve_bytes < Twingate.output_bytes_max);
 }
 
 fn answered(request: Twingate.Request, text: []const u8) []const u8 {
@@ -453,7 +584,7 @@ fn answered(request: Twingate.Request, text: []const u8) []const u8 {
 }
 
 fn collect(
-    gpa: Allocator,
+    capture: *Capture,
     io: std.Io,
     child: *std.process.Child,
     timeout: std.Io.Timeout,
@@ -465,26 +596,17 @@ fn collect(
     assert(limit.bytes > 0);
     assert(limit.bytes <= Twingate.output_bytes_max);
 
-    var streams: std.Io.File.MultiReader.Buffer(2) = undefined;
-    var output: std.Io.File.MultiReader = undefined;
-
-    output.init(gpa, io, streams.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer output.deinit();
+    capture.start(.{ .stderr = child.stderr.?, .stdout = child.stdout.? });
+    defer capture.batch.cancel(io);
 
     const deadline = timeout.toDeadline(io);
-    const stdout_reader = output.reader(0);
-    const stderr_reader = output.reader(1);
 
     var fill_count: u32 = 0;
 
     const truncated = while (fill_count < fill_count_max) : (fill_count += 1) {
-        output.fill(reserve_bytes, deadline) catch |err| switch (err) {
-            error.EndOfStream => break false,
-            else => |other| return other,
-        };
-
-        if (stderr_reader.bufferedLen() > Twingate.output_bytes_max) return error.StreamTooLong;
-        if (stdout_reader.bufferedLen() <= limit.bytes) continue;
+        if (!try capture.fill(io, deadline)) break false;
+        if (capture.length(.stderr) > Twingate.output_bytes_max) return error.StreamTooLong;
+        if (capture.length(.stdout) <= limit.bytes) continue;
         if (limit.overflow == .fail) return error.StreamTooLong;
 
         break true;
@@ -493,18 +615,18 @@ fn collect(
     };
 
     if (truncated) {
-        output.batch.cancel(io);
+        capture.batch.cancel(io);
         child.stdout.?.close(io);
         child.stderr.?.close(io);
         child.stdout = null;
         child.stderr = null;
     }
 
-    try output.checkAnyError();
+    if (capture.failure) |failure| return failure;
 
     const term = try child.wait(io);
-    const stdout = try output.toOwnedSlice(0);
-    const stderr = try output.toOwnedSlice(1);
+    const stdout = capture.text(.stdout);
+    const stderr = capture.text(.stderr);
     const kept = if (truncated) whole_lines(stdout[0..limit.bytes]) else stdout;
 
     assert(kept.len <= limit.bytes);
@@ -990,8 +1112,8 @@ test "a journal read that fails reports what journalctl printed to stderr" {
 test "a child that keeps writing is stopped at the deadline rather than after each read" {
     const io = testing.io;
 
-    var scratch: [Twingate.scratch_bytes_max]u8 = undefined;
-    var fixed_buffer = std.heap.FixedBufferAllocator.init(&scratch);
+    const capture = try testing.allocator.create(Capture);
+    defer testing.allocator.destroy(capture);
 
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", "while :; do echo tick; sleep 0.05; done" },
@@ -1011,7 +1133,7 @@ test "a child that keeps writing is stopped at the deadline rather than after ea
 
     const limit: Limit = .{ .bytes = Twingate.output_bytes_max, .overflow = .fail };
     const before_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-    const result = collect(fixed_buffer.allocator(), io, &child, timeout, limit);
+    const result = collect(capture, io, &child, timeout, limit);
     const after_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     const elapsed_ms = after_ms - before_ms;
 

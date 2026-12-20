@@ -27,6 +27,7 @@ pub const Fake = struct {
         journalctl,
         levels,
         notifier,
+        notifier_fail,
         pkexec,
         prompt,
         resources,
@@ -47,6 +48,7 @@ pub const Fake = struct {
                 .journalctl => "journalctl",
                 .levels => "levels.log",
                 .notifier => "twingate-notifier",
+                .notifier_fail => "notifier.fail",
                 .pkexec => "pkexec",
                 .prompt => "prompt.txt",
                 .resources => "resources.txt",
@@ -149,7 +151,8 @@ pub const Fake = struct {
         const permissions: std.Io.File.Permissions = switch (file) {
             .journalctl, .notifier, .pkexec, .twingate => .executable_file,
             .accounts, .calls, .deny, .fail, .hang, .inventory, .journal => .default_file,
-            .journal_repeat, .levels, .prompt, .resources, .status, .status_queue => .default_file,
+            .journal_repeat, .levels, .notifier_fail, .prompt, .resources => .default_file,
+            .status, .status_queue => .default_file,
         };
 
         try fake.temporary.dir.writeFile(io, .{
@@ -196,6 +199,7 @@ const notifier_script =
     \\echo "twingate-notifier $*" >> "$here/calls.log"
     \\echo "$* ${LOG_LEVEL-unset}" >> "$here/levels.log"
     \\if [ -f "$here/fail" ]; then echo "Twingate refused" >&2; exit 1; fi
+    \\if [ -f "$here/notifier.fail" ]; then echo "Twingate refused" >&2; exit 1; fi
     \\case "$1" in
     \\resources) cat "$here/inventory.json" ;;
     \\auth)

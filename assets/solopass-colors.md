@@ -18,9 +18,9 @@ The tray draws the same symbol on a flat circle whose color follows the state of
 
 | State | Color |
 |---|---|
-| Busy | `#F59E0B` |
-| Connected | `#10B981` |
-| Disconnected | `#71717A` |
+| Busy | `#E9B04A` |
+| Connected | `#4CC38A` |
+| Disconnected | `#797B80` |
 
 ## Mono
 

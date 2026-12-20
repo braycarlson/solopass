@@ -1,273 +1,133 @@
 const std = @import("std");
 
-const dvui = @import("dvui");
+const ghost = @import("ghost");
 const umbra = @import("umbra");
 
 const Action = @import("action.zig").Action;
 const Appearance = @import("appearance.zig").Appearance;
 const Autostart = @import("autostart.zig").Autostart;
-const IndicatorType = @import("indicator.zig").IndicatorType;
-const Journal = @import("journal.zig").Journal;
+const service_start = @import("autostart.zig").service_start;
+const channel = @import("channel.zig");
+const core_module = @import("core.zig");
+const Elapsed = @import("elapsed.zig").Elapsed;
 const Session = @import("session.zig").Session;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const Table = @import("table.zig").Table;
 const theme = @import("theme.zig");
-const theme_of = @import("theme.zig").theme_of;
-const Twingate = @import("twingate.zig").Twingate;
-const View = @import("view.zig").View;
-const wayland = @import("wayland.zig");
-const Worker = @import("worker.zig").Worker;
-const x11 = @import("x11.zig");
+const view_module = @import("view.zig");
 
 const assert = std.debug.assert;
-const c = dvui.backend.c;
 const log = std.log.scoped(.solopass);
 
-const Allocator = std.mem.Allocator;
-const Backend = dvui.backend;
+const Application = ghost.ApplicationType(view_module.capacity, ghost.Native);
+const Core = core_module.Core;
 const Environ = std.process.Environ;
-const Indicator = IndicatorType(umbra.App, Host);
+const FromWindow = channel.FromWindow;
+const Geometry = channel.Geometry;
+const Host = core_module.Host;
 const Scheme = theme.Scheme;
+const ToWindow = channel.ToWindow;
+const View = view_module.ViewType(Application);
+const Widget = ghost.Widget;
 
-const Activation = struct {
-    bytes: [activation_token_bytes_max]u8,
-    length: u32,
-    mutex: std.Io.Mutex,
-
-    const empty: Activation = .{ .bytes = undefined, .length = 0, .mutex = .init };
-
-    fn store(activation: *Activation, io: std.Io, token: []const u8) void {
-        assert(token.len <= activation_token_bytes_max);
-
-        activation.mutex.lockUncancelable(io);
-        defer activation.mutex.unlock(io);
-
-        @memcpy(activation.bytes[0..token.len], token);
-
-        activation.length = @intCast(token.len);
-
-        assert(std.mem.eql(u8, activation.bytes[0..activation.length], token));
-    }
-
-    fn take(
-        activation: *Activation,
-        io: std.Io,
-        buffer: *[activation_token_bytes_max + 1]u8,
-    ) [:0]const u8 {
-        activation.mutex.lockUncancelable(io);
-        defer activation.mutex.unlock(io);
-
-        const length = activation.length;
-
-        assert(length <= activation_token_bytes_max);
-
-        @memcpy(buffer[0..length], activation.bytes[0..length]);
-
-        buffer[length] = 0;
-        activation.length = 0;
-
-        assert(activation.length == 0);
-
-        return buffer[0..length :0];
-    }
-};
+pub const std_options: std.Options = .{ .signal_stack_size = null };
 
 const App = struct {
     appearance: ?Appearance,
     autostart: ?Autostart,
     autostart_enabled: bool,
-    group: std.Io.Group,
     host: Host,
-    indicator: Indicator,
-    indicator_thread: ?std.Thread,
     io: std.Io,
-    journal: Journal,
+    link: *std.Io.Writer,
     log_open: bool,
+    minute_timer: ?ghost.Timer,
     session: Session,
     snapshot: Snapshot,
-    worker: Worker,
 
-    const InitError = Allocator.Error || std.Io.ConcurrentError;
+    fn init(app: *App, io: std.Io, link: *std.Io.Writer, begin: *const channel.Start) void {
+        assert(begin.token.length <= channel.token_bytes_max);
 
-    fn init(
-        app: *App,
-        gpa: Allocator,
-        io: std.Io,
-        window: *dvui.Window,
-        environment: *const Environ.Map,
-        appearance: *const ?Appearance,
-    ) InitError!void {
-        const paths: Twingate.Paths = .system;
-
-        app.* = .{
-            .appearance = appearance.*,
-            .autostart = autostart_find(io),
-            .autostart_enabled = false,
-            .group = .init,
-            .host = .init(window),
-            .indicator = undefined,
-            .indicator_thread = null,
-            .io = io,
-            .journal = undefined,
-            .log_open = false,
-            .session = undefined,
-            .snapshot = .initial,
-            .worker = undefined,
-        };
-
+        app.appearance = appearance_find(io);
+        app.autostart = autostart_find(io);
+        app.autostart_enabled = false;
+        app.host = .init(io);
+        app.io = io;
+        app.link = link;
+        app.log_open = false;
+        app.minute_timer = null;
+        app.snapshot = .initial;
         app.session.init();
+        app.session.listen(io, .{ .context = app, .notify = App.notify });
+        app.host.show(io, begin.token.slice());
 
-        try app.worker.init(gpa, io, &app.session, &paths, environment);
-        errdefer app.worker.deinit();
-
-        try app.journal.init(gpa, io, &app.session, &paths, environment);
-        errdefer app.journal.deinit();
-
-        try app.group.concurrent(io, Worker.run, .{&app.worker});
-        errdefer app.group.cancel(io);
-
-        try app.group.concurrent(io, Journal.run, .{&app.journal});
-
-        const arguments = .{ &app.indicator, io, &app.session, &app.host };
-        const options: std.Thread.SpawnConfig = .{ .stack_size = indicator_stack_bytes };
-
-        app.indicator_thread = std.Thread.spawn(options, Indicator.main, arguments) catch |err| {
-            log.err("the indicator thread did not start: {t}", .{err});
-            app.host.fail();
-
-            return;
-        };
-
-        assert(app.indicator_thread != null);
+        assert(app.host.showing.load(.acquire));
+        assert(app.snapshot.generation == 0);
     }
 
-    fn deinit(app: *App) void {
-        assert(!app.host.is_stopping());
-
-        app.host.stopping.store(true, .release);
-        app.group.cancel(app.io);
-
-        if (app.indicator_thread) |thread| thread.join();
-
-        app.indicator_thread = null;
-        app.journal.deinit();
-        app.worker.deinit();
-
-        assert(app.host.is_stopping());
-    }
-
-    fn apply(app: *App, choice: View.Choice) void {
+    fn apply(app: *App, application: *Application, choice: view_module.Choice) void {
         if (choice == .dismiss) assert(app.snapshot.message.text.length > 0);
         if (choice == .sign_in) assert(app.snapshot.needs_sign_in());
 
         switch (choice) {
             .act => |action| app.submit(action, ""),
             .autostart => |enabled| app.set_autostart(enabled),
-            .dismiss => app.session.clear_message(app.io),
+            .dismiss => |generation| app.send(&.{ .dismiss = generation }),
             .log => |open| app.show_log(open),
-            .scheme => |scheme| app.set_scheme(scheme),
-            .sign_in => app.sign_in(),
+            .scheme => |scheme| app.set_scheme(application, scheme),
+            .sign_in => app.sign_in(application),
             .switch_account => |index| app.switch_account(index),
         }
-
-        dvui.refresh(null, @src(), null);
     }
 
-    fn enable_autostart(app: *App, autostart: *const Autostart) void {
-        assert(!app.autostart_enabled);
+    fn message_send(app: *App, kind: Snapshot.Message.Kind, text: []const u8) void {
+        assert(text.len > 0);
+        assert(text.len <= Snapshot.message_bytes_max);
 
-        var buffer: [Autostart.path_bytes_max]u8 = undefined;
+        var message: FromWindow = .{ .message = .{ .kind = kind, .text = .empty } };
 
-        const length = std.process.executablePath(app.io, &buffer) catch |err| {
-            app.report("Solopass could not find its own executable", err);
+        message.message.text.set(text);
+        app.send(&message);
+    }
+
+    fn minute_schedule(
+        app: *App,
+        application: *Application,
+        connected_seconds: ?u64,
+    ) void {
+        if (connected_seconds) |seconds| assert(seconds <= Elapsed.seconds_max);
+
+        const seconds = connected_seconds orelse {
+            if (app.minute_timer) |timer| {
+                application.timer_stop(timer);
+                app.minute_timer = null;
+            }
 
             return;
         };
 
-        assert(length > 0);
+        if (!app.host.is_visible()) return;
+        if (app.minute_timer != null) return;
 
-        autostart.enable(app.io, buffer[0..length]) catch |err| switch (err) {
-            error.ExecutableUnsafe => app.session.set_message(
-                app.io,
-                .failure,
-                "Start at login needs Solopass at a path without spaces or symbols.",
-            ),
-            else => app.report("Start at login could not be turned on", err),
-        };
-    }
+        const minute: u64 = std.time.s_per_min;
+        const remaining_ns = (minute - seconds % minute) * std.time.ns_per_s;
 
-    fn frame(app: *App) Frame {
-        assert(!app.host.is_stopping());
-        assert(dvui.currentWindow() == app.host.window);
+        assert(remaining_ns > 0);
+        assert(remaining_ns <= minute * std.time.ns_per_s);
 
-        if (app.host.quitting.load(.acquire)) return .quit;
-
-        if (app.host.failed.load(.acquire)) {
-            if (!app.host.is_visible()) app.show();
-        } else {
-            app.intercept_close();
-        }
-
-        if (app.host.showing.swap(false, .acq_rel)) app.show();
-
-        const generation = app.snapshot.generation;
-        const copied = app.session.copy(app.io, &app.snapshot);
-
-        if (copied) assert(app.snapshot.generation > generation);
-        if (!copied) assert(app.snapshot.generation == generation);
-
-        if (app.host.signing_in.swap(false, .acq_rel)) app.sign_in();
-
-        const now_seconds = std.Io.Clock.boot.now(app.io).toSeconds();
-
-        assert(now_seconds >= 0);
-
-        if (app.autostart) |*autostart| app.autostart_enabled = autostart.is_enabled(app.io);
-
-        const view: View = .{
-            .autostart = app.autostart_enabled,
-            .connected_seconds = app.snapshot.connected_seconds(now_seconds),
-            .log_open = app.log_open,
-            .snapshot = &app.snapshot,
-        };
-
-        if (view.frame()) |choice| app.apply(choice);
-        if (app.host.is_visible()) schedule_refresh(&app.snapshot);
-
-        return if (copied) .layout else .present;
-    }
-
-    fn hide(app: *App) void {
-        assert(dvui.currentWindow() == app.host.window);
-
-        const window = dvui.currentWindow().backend.impl.window;
-
-        if (!c.SDL_HideWindow(window)) {
-            log.warn("the window did not hide: {s}", .{c.SDL_GetError()});
+        app.minute_timer = application.timer_start(remaining_ns, .one_shot) catch |err| {
+            log.warn("the session clock timer did not start: {t}", .{err});
 
             return;
-        }
-
-        app.host.visible.store(false, .release);
-
-        assert(!app.host.is_visible());
+        };
     }
 
-    fn intercept_close(app: *App) void {
-        const window = dvui.currentWindow();
+    fn notify(context: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(context));
 
-        assert(window == app.host.window);
+        assert(app.session.listener != null);
+        assert(app.link.buffer.len > 0);
 
-        for (dvui.events()) |*event| {
-            if (event.handled) continue;
-            if (event.evt != .window) continue;
-            if (event.evt.window.action != .close) continue;
-
-            event.handle(@src(), window.data());
-            app.hide();
-
-            assert(event.handled);
-        }
+        app.host.refresh();
     }
 
     fn report(app: *App, comptime prefix: []const u8, err: anyerror) void {
@@ -282,13 +142,12 @@ const App = struct {
         assert(std.mem.endsWith(u8, text, "."));
 
         log.warn("{s}", .{text});
-        app.session.set_message(app.io, .failure, text);
+        app.message_send(.failure, text);
     }
 
     fn save_scheme(app: *App, scheme: Scheme) void {
         const appearance = if (app.appearance) |*found| found else {
-            app.session.set_message(
-                app.io,
+            app.message_send(
                 .failure,
                 "Solopass has no configuration directory to save the theme in.",
             );
@@ -301,21 +160,32 @@ const App = struct {
         };
     }
 
+    fn send(app: *App, message: *const FromWindow) void {
+        assert(app.session.listener != null);
+        assert(app.link.buffer.len > 0);
+
+        channel.send(FromWindow, app.link, message) catch |err| {
+            log.warn("the tray process did not take the {t} message: {t}", .{ message.*, err });
+        };
+    }
+
     fn set_autostart(app: *App, enabled: bool) void {
         assert(enabled != app.autostart_enabled);
 
         const autostart = if (app.autostart) |*found| found else {
-            app.session.set_message(
-                app.io,
-                .failure,
-                "Start at login is unavailable on this desktop.",
-            );
+            app.message_send(.failure, "Start at login is unavailable on this desktop.");
 
             return;
         };
 
         if (enabled) {
-            app.enable_autostart(autostart);
+            autostart.enable(app.io) catch |err| switch (err) {
+                error.ServiceMissing => app.message_send(
+                    .failure,
+                    "Start at login needs the Solopass service installed.",
+                ),
+                else => app.report("Start at login could not be turned on", err),
+            };
         } else {
             autostart.disable(app.io) catch |err| {
                 app.report("Start at login could not be turned off", err);
@@ -325,19 +195,22 @@ const App = struct {
         app.autostart_enabled = autostart.is_enabled(app.io);
     }
 
-    fn set_scheme(app: *App, scheme: Scheme) void {
-        assert(theme.scheme_of(&dvui.currentWindow().theme) != scheme);
+    fn set_scheme(app: *App, application: *Application, scheme: Scheme) void {
+        const target = theme.color_scheme_of(scheme);
 
-        dvui.themeSet(theme_of(scheme));
+        assert(application.color_scheme_of() != target);
+
+        application.color_scheme_set(target) catch |err| {
+            log.warn("the display did not take the theme: {t}", .{err});
+        };
+
         app.save_scheme(scheme);
 
-        assert(theme.scheme_of(&dvui.currentWindow().theme) == scheme);
+        assert(application.color_scheme_of() == target);
     }
 
-    fn show(app: *App) void {
-        assert(dvui.currentWindow() == app.host.window);
-
-        const window = dvui.currentWindow().backend.impl.window;
+    fn show(app: *App, application: *Application, window: Widget) void {
+        assert(application.tree.is_live(window));
 
         var buffer: [activation_token_bytes_max + 1]u8 = undefined;
 
@@ -345,31 +218,17 @@ const App = struct {
 
         assert(token.len <= activation_token_bytes_max);
 
-        const raise = Raise.choose(.{
-            .hidden = (c.SDL_GetWindowFlags(window) & c.SDL_WINDOW_HIDDEN) != 0,
-            .token = token.len > 0,
-            .wayland = video_wayland(),
-        });
-
-        if (raise == .token_with_show) activation_hand(token);
-
-        if (!c.SDL_ShowWindow(window)) {
-            log.warn("the window did not show: {s}", .{c.SDL_GetError()});
+        application.window_show(window) catch |err| {
+            log.warn("the window did not show: {t}", .{err});
 
             return;
-        }
+        };
 
-        switch (raise) {
-            .request => {
-                _ = c.SDL_RaiseWindow(window);
-                activate_x11(window);
-            },
-            .token_now => activate_wayland(window, token),
-            .token_with_show => {},
-        }
+        application.window_activate(window, .{ .token = token }) catch |err| {
+            log.warn("the window did not activate: {t}", .{err});
+        };
 
         app.host.visible.store(true, .release);
-        dvui.refresh(null, @src(), null);
 
         assert(app.host.is_visible());
     }
@@ -379,18 +238,29 @@ const App = struct {
 
         app.log_open = open;
 
-        if (open) app.session.request_log(app.io);
+        if (open) app.send(&.log);
 
         assert(app.log_open == open);
     }
 
-    fn sign_in(app: *App) void {
-        if (!app.snapshot.needs_sign_in()) return;
+    fn sign_in(app: *App, application: *Application) void {
+        const url = app.sign_in_prepare() orelse return;
+
+        assert(url.len > 0);
+
+        application.url_open(url) catch |err| {
+            log.warn("the sign-in page did not open: {t}", .{err});
+            app.message_send(.failure, "The sign-in page did not open in a browser.");
+        };
+    }
+
+    fn sign_in_prepare(app: *App) ?[]const u8 {
+        if (!app.snapshot.needs_sign_in()) return null;
 
         const url = app.snapshot.sign_in_url() orelse {
             if (app.snapshot.pending == null) app.submit(.sign_in, "");
 
-            return;
+            return null;
         };
 
         const status = app.snapshot.status;
@@ -398,9 +268,61 @@ const App = struct {
         assert(url.len > 0);
         assert(status == .authenticating or status == .online);
 
-        if (dvui.openURL(.{ .url = url })) return;
+        return url;
+    }
 
-        app.session.set_message(app.io, .failure, "The sign-in page did not open in a browser.");
+    fn state_current(app: *const App) view_module.State {
+        const now_seconds = std.Io.Clock.boot.now(app.io).toSeconds();
+
+        assert(now_seconds >= 0);
+
+        return .{
+            .autostart = app.autostart_enabled,
+            .connected_seconds = app.snapshot.connected_seconds(now_seconds),
+            .log_open = app.log_open,
+            .snapshot = &app.snapshot,
+        };
+    }
+
+    fn step(
+        app: *App,
+        application: *Application,
+        view: *View,
+        window: Widget,
+        changed: bool,
+    ) View.Error!bool {
+        assert(!app.host.is_stopping());
+        assert(application.tree.is_live(window));
+
+        if (app.host.quitting.load(.acquire)) return false;
+
+        const generation = app.snapshot.generation;
+        const copied = app.session.copy(app.io, &app.snapshot);
+
+        if (copied) assert(app.snapshot.generation > generation);
+        if (!copied) assert(app.snapshot.generation == generation);
+
+        if (app.host.signing_in.swap(false, .acq_rel)) app.sign_in(application);
+
+        const showing = app.host.showing.swap(false, .acq_rel);
+
+        var needed = changed;
+
+        if (copied) needed = true;
+        if (showing) needed = true;
+
+        if (needed) {
+            if (app.autostart) |*autostart| app.autostart_enabled = autostart.is_enabled(app.io);
+
+            const state = app.state_current();
+
+            try view.synchronize(application, &state);
+            app.minute_schedule(application, state.connected_seconds);
+        }
+
+        if (showing) app.show(application, window);
+
+        return true;
     }
 
     fn submit(app: *App, action: Action, account: []const u8) void {
@@ -408,13 +330,15 @@ const App = struct {
         assert(app.snapshot.pending == null);
 
         if (action != .switch_account) assert(account.len == 0);
-        if (app.session.submit(app.io, action, account)) return;
 
-        log.info("{t} was refused while another command runs", .{action});
+        var command: Session.Command = .{ .account = .empty, .action = action };
+
+        command.account.set(account);
+        app.send(&.{ .submit = command });
     }
 
     fn switch_account(app: *App, index: u32) void {
-        assert(index < View.account_count_max);
+        assert(index < view_module.account_count_max);
 
         const accounts: Table = .init(app.snapshot.accounts.slice());
         const line = accounts.row(index) orelse return;
@@ -426,146 +350,76 @@ const App = struct {
     }
 };
 
-const Frame = enum {
-    layout,
-    present,
-    quit,
+const Desktop = struct {
+    environ: Environ,
+    gnome: bool,
+    io: std.Io,
 };
 
-const Hint = struct {
-    name: [:0]const u8,
-    value: [:0]const u8,
+const EventOutcome = enum {
+    changed,
+    close,
+    unchanged,
 };
 
-const Host = struct {
-    activation: Activation,
-    failed: std.atomic.Value(bool),
-    quitting: std.atomic.Value(bool),
-    showing: std.atomic.Value(bool),
-    signing_in: std.atomic.Value(bool),
-    stopping: std.atomic.Value(bool),
-    visible: std.atomic.Value(bool),
-    window: *dvui.Window,
+const IconBuffer = struct {
+    image: [1]ghost.Image,
+    pixels: [icon_side * icon_side]u32,
+    value: ghost.Icon,
+};
 
-    fn init(window: *dvui.Window) Host {
-        return .{
-            .activation = .empty,
-            .failed = .init(false),
-            .quitting = .init(false),
-            .showing = .init(false),
-            .signing_in = .init(false),
-            .stopping = .init(false),
-            .visible = .init(false),
-            .window = window,
+const Mode = enum {
+    background,
+    launch,
+    window,
+};
+
+const WakerBox = struct {
+    waker: Application.Waker,
+
+    fn wake(context: *anyopaque) void {
+        const box: *WakerBox = @ptrCast(@alignCast(context));
+
+        box.waker.wake(wake_payload) catch |err| switch (err) {
+            error.WakeQueueFull => {},
         };
     }
-
-    pub fn fail(host: *Host) void {
-        host.failed.store(true, .release);
-        host.wake();
-
-        assert(host.failed.load(.acquire));
-    }
-
-    pub fn is_stopping(host: *const Host) bool {
-        return host.stopping.load(.acquire);
-    }
-
-    pub fn is_visible(host: *const Host) bool {
-        return host.visible.load(.acquire);
-    }
-
-    pub fn quit(host: *Host) void {
-        host.quitting.store(true, .release);
-        host.wake();
-
-        assert(host.quitting.load(.acquire));
-    }
-
-    pub fn show(host: *Host, io: std.Io, token: []const u8) void {
-        assert(token.len <= activation_token_bytes_max);
-
-        host.activation.store(io, token);
-        host.showing.store(true, .release);
-        host.wake();
-    }
-
-    pub fn sign_in(host: *Host) void {
-        host.signing_in.store(true, .release);
-        host.wake();
-    }
-
-    fn wake(host: *Host) void {
-        dvui.refresh(host.window, @src(), null);
-    }
 };
 
-const Pacing = struct {
-    hidden: bool,
-
-    const initial: Pacing = .{ .hidden = false };
-
-    fn present(pacing: *Pacing, outcome: Frame, drifted: bool) bool {
-        const hidden_last = pacing.hidden;
-        const stale = if (drifted) true else outcome == .layout;
-        const shown = if (hidden_last) true else !stale;
-
-        pacing.hidden = !shown;
-
-        if (hidden_last) assert(shown);
-        if (!shown) assert(stale);
-
-        return shown;
-    }
-};
-
-const Raise = enum {
-    request,
-    token_now,
-    token_with_show,
-
-    const Situation = struct {
-        hidden: bool,
-        token: bool,
-        wayland: bool,
-    };
-
-    fn choose(situation: Situation) Raise {
-        if (!situation.wayland) return .request;
-        if (!situation.token) return .request;
-        if (situation.hidden) return .token_with_show;
-
-        return .token_now;
-    }
-};
-
-const X11Window = struct {
-    display: *x11.Display,
-    window: u32,
-};
-
-const activation_token_bytes_max = umbra.limits.activation_token_bytes_max;
+const activation_token_bytes_max = core_module.activation_token_bytes_max;
 const activation_variable = "XDG_ACTIVATION_TOKEN";
-const autostart_name = "autostart";
+const background_argument = "--background";
 const config_name = "solopass";
+const coordinate_magnitude_max: u32 = 1 << 16;
 const desktop_key = "XDG_CURRENT_DESKTOP";
 const desktop_name_count_max: u32 = 16;
 const desktop_name_gnome = "GNOME";
 const frame_count_max: u64 = 1 << 48;
-const indicator_stack_bytes: u32 = std.Thread.SpawnConfig.default_stack_size;
+const icon_side: u32 = 256;
 const message_bytes_max: u32 = 160;
-const refresh_micros: i32 = 500 * std.time.us_per_ms;
+const message_round_max: u64 = 1 << 48;
+const reader_stack_bytes: u32 = 512 * 1024;
 const scheme_fallback: Scheme = .dark;
+const stream_buffer_bytes: u32 = 4096;
+const systemd_name = "systemd";
+const wake_payload: u64 = 1;
 
 comptime {
     assert(message_bytes_max <= Snapshot.message_bytes_max);
-    assert(refresh_micros > 0);
+    assert(reader_stack_bytes >= 4 * @sizeOf(ToWindow));
+    assert(stream_buffer_bytes >= @sizeOf(FromWindow));
 }
 
 pub fn main(init: std.process.Init) u8 {
     assert(init.minimal.args.vector.len > 0);
 
-    start(&init) catch |err| {
+    const result = switch (mode_of(init.minimal.args)) {
+        .background => background(&init),
+        .launch => launch(&init),
+        .window => window_start(&init),
+    };
+
+    result catch |err| {
         log.err("solopass stopped: {t}", .{err});
 
         return 1;
@@ -574,101 +428,13 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
-fn start(init: *const std.process.Init) !void {
-    set_hint(.{ .name = "SDL_QUIT_ON_LAST_WINDOW_CLOSE", .value = "0" });
-    set_hint(.{ .name = "SDL_VIDEO_ALLOW_SCREENSAVER", .value = "1" });
+fn activation_token(environ: *const Environ.Map) []const u8 {
+    const token = environ.get(activation_variable) orelse return "";
+    if (token.len > activation_token_bytes_max) return "";
 
-    const gnome = desktop_gnome(init.environ_map);
+    assert(token.len <= umbra.Instance.token_bytes_max);
 
-    if (gnome) set_hint(.{ .name = "SDL_VIDEO_DRIVER", .value = "x11,wayland" });
-
-    var sdl = try Backend.initWindow(.{
-        .io = init.io,
-        .environ_map = init.environ_map,
-        .size = .{ .w = 560, .h = 680 },
-        .min_size = .{ .w = 380, .h = 520 },
-        .vsync = true,
-        .org = "braycarlson",
-        .app = "solopass",
-        .title = "Solopass",
-        .hidden = true,
-        .persist_window_geometry = false,
-    });
-
-    defer sdl.deinit();
-
-    icon_set(sdl.window);
-
-    if (gnome) maximize_disable_x11(sdl.window);
-
-    const appearance = appearance_find(init.io);
-    const saved = if (appearance) |*found| scheme_load(init.io, found) else null;
-    const scheme = saved orelse scheme_preferred(&sdl) orelse scheme_fallback;
-    var open = true;
-
-    var window = try dvui.Window.init(@src(), init.gpa, sdl.backend(), .{
-        .open_flag = &open,
-        .theme = theme_of(scheme),
-    });
-
-    defer window.deinit();
-
-    assert(theme.scheme_of(&window.theme) == scheme);
-
-    window.snap_to_pixels = theme.snap_to_pixels;
-
-    const app = try init.gpa.create(App);
-    defer init.gpa.destroy(app);
-
-    try app.init(init.gpa, init.io, &window, init.environ_map, &appearance);
-    defer app.deinit();
-
-    assert(app.host.window == &window);
-
-    try run(app, &sdl, &window, &open);
-}
-
-fn activate_wayland(window: *c.SDL_Window, token: [:0]const u8) void {
-    assert(token.len > 0);
-    assert(token.len <= activation_token_bytes_max);
-
-    const properties = c.SDL_GetWindowProperties(window);
-
-    const display_pointer = c.SDL_GetPointerProperty(
-        properties,
-        c.SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
-        null,
-    );
-
-    const surface_pointer = c.SDL_GetPointerProperty(
-        properties,
-        c.SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
-        null,
-    );
-
-    const display: *wayland.Display = @ptrCast(display_pointer orelse return);
-    const surface: *wayland.Surface = @ptrCast(surface_pointer orelse return);
-
-    wayland.activate(display, surface, token);
-}
-
-fn activate_x11(window: *c.SDL_Window) void {
-    const target = x11_window(window) orelse return;
-
-    assert(target.window > 0);
-
-    x11.activate(target.display, target.window);
-}
-
-fn activation_hand(token: [:0]const u8) void {
-    assert(token.len > 0);
-    assert(token.len <= activation_token_bytes_max);
-
-    const environment = c.SDL_GetEnvironment() orelse return;
-
-    if (c.SDL_SetEnvironmentVariable(environment, activation_variable, token.ptr, true)) return;
-
-    log.warn("the activation token did not reach SDL: {s}", .{c.SDL_GetError()});
+    return token;
 }
 
 fn appearance_find(io: std.Io) ?Appearance {
@@ -692,19 +458,29 @@ fn appearance_find(io: std.Io) ?Appearance {
 fn autostart_find(io: std.Io) ?Autostart {
     var buffer: [umbra.limits.path_bytes_max]u8 = undefined;
 
-    const directory = umbra.App.config_dir(io, &buffer, autostart_name) catch |err| {
-        log.warn("the autostart directory is unknown: {t}", .{err});
+    const directory = umbra.App.config_dir(io, &buffer, systemd_name) catch |err| {
+        log.warn("the systemd configuration directory is unknown: {t}", .{err});
 
         return null;
     };
 
-    assert(std.mem.endsWith(u8, directory, autostart_name));
+    assert(std.mem.endsWith(u8, directory, systemd_name));
 
-    return Autostart.init(directory) catch |err| {
-        log.warn("the autostart directory is too long for its entry: {t}", .{err});
+    return Autostart.init(directory, .user) catch |err| {
+        log.warn("the systemd configuration directory is too long for the link: {t}", .{err});
 
         return null;
     };
+}
+
+fn background(init: *const std.process.Init) !void {
+    const instance = instance_find(init.io) orelse return primary(init, null, null);
+
+    if (!try instance.claim(init.io)) return;
+
+    defer instance.release(init.io);
+
+    try primary(init, instance, null);
 }
 
 fn desktop_gnome(environ: *const Environ.Map) bool {
@@ -724,91 +500,216 @@ fn desktop_gnome(environ: *const Environ.Map) bool {
     return false;
 }
 
-fn icon_set(window: *c.SDL_Window) void {
-    const bytes = @embedFile("icon");
+fn geometry_of(application: *Application, window: Widget) ?Geometry {
+    assert(application.tree.is_live(window));
 
-    var width: c_int = 0;
-    var height: c_int = 0;
-    var channels: c_int = 0;
+    const position = application.window_position_of(window) orelse return null;
+    const rect = application.rect_of(window);
 
-    const pixels = dvui.c.stbi_load_from_memory(bytes, bytes.len, &width, &height, &channels, 4);
+    if (rect.width <= 0) return null;
+    if (rect.height <= 0) return null;
+    if (@abs(position.column) > coordinate_magnitude_max) return null;
+    if (@abs(position.row) > coordinate_magnitude_max) return null;
 
-    if (pixels == null) {
-        log.warn("the window icon did not decode: {s}", .{dvui.c.stbi_failure_reason()});
+    return .{
+        .height = rect.height,
+        .left = position.column,
+        .top = position.row,
+        .width = rect.width,
+    };
+}
 
-        return;
+fn handle_event(
+    app: *App,
+    application: *Application,
+    view: *View,
+    event: ghost.Event,
+) EventOutcome {
+    assert(application.tree.is_live(view.window));
+    assert(@tagName(event).len > 0);
+
+    switch (event) {
+        .close_requested, .quit_requested => return .close,
+        .color_scheme_changed => return .changed,
+        .woken => return .unchanged,
+        .timer_expired => |timer| {
+            if (app.minute_timer == timer) {
+                app.minute_timer = null;
+
+                return .changed;
+            }
+        },
+        else => {},
     }
 
-    defer dvui.c.stbi_image_free(pixels);
+    const state = app.state_current();
 
-    assert(width > 0);
-    assert(width == height);
+    if (view.handle(application, event, &state)) |choice| {
+        app.apply(application, choice);
 
-    const surface = c.SDL_CreateSurfaceFrom(
-        width,
-        height,
-        c.SDL_PIXELFORMAT_ABGR8888,
-        @ptrCast(pixels),
-        4 * width,
-    ) orelse {
-        log.warn("the window icon surface was not made: {s}", .{c.SDL_GetError()});
+        return .changed;
+    }
 
-        return;
+    return .unchanged;
+}
+
+fn icon_decode(
+    scratch: *ghost.png.Scratch,
+    target: *IconBuffer,
+) ?*const ghost.Icon {
+    assert(target.pixels.len == icon_side * icon_side);
+    assert(scratch.rows.len == 2);
+
+    const bytes = @embedFile("icon");
+
+    const decoded = ghost.png.decode(bytes, scratch, &target.pixels) catch |err| {
+        log.warn("the window icon did not decode: {t}", .{err});
+
+        return null;
     };
 
-    defer c.SDL_DestroySurface(surface);
+    assert(decoded.width == icon_side);
+    assert(decoded.height == icon_side);
 
-    if (c.SDL_SetWindowIcon(window, surface)) return;
+    target.image[0] = decoded;
+    target.value = .{ .images = target.image[0..1] };
 
-    log.debug("the compositor takes the icon from the desktop entry: {s}", .{c.SDL_GetError()});
+    return &target.value;
 }
 
-fn maximize_disable_x11(window: *c.SDL_Window) void {
-    const target = x11_window(window) orelse return;
+fn instance_find(io: std.Io) ?*umbra.Instance {
+    const static = struct {
+        var buffer: [umbra.limits.path_bytes_max]u8 = undefined;
+        var instance: umbra.Instance = undefined;
+    };
 
-    assert(target.window > 0);
+    const directory = umbra.App.state_dir(io, &static.buffer, config_name) catch |err| {
+        log.warn("the state directory is unknown, so this instance runs alone: {t}", .{err});
 
-    x11.maximize_disable(target.display, target.window);
+        return null;
+    };
+
+    static.instance.init(directory) catch |err| {
+        log.warn("the state directory is too long, so this instance runs alone: {t}", .{err});
+
+        return null;
+    };
+
+    assert(static.instance.lock == null);
+
+    return &static.instance;
 }
 
-fn run(app: *App, sdl: *Backend, window: *dvui.Window, open: *const bool) !void {
-    assert(app.host.window == window);
+fn launch(init: *const std.process.Init) !void {
+    const token = activation_token(init.environ_map);
+    const instance = instance_find(init.io) orelse return primary(init, null, token);
 
-    var interrupted = false;
-    var pacing: Pacing = .initial;
+    try instance.request(init.io, token);
+
+    if (!try instance.claim(init.io)) return;
+
+    instance.release(init.io);
+
+    if (service_start(init.io)) return;
+    if (!try instance.claim(init.io)) return;
+
+    defer instance.release(init.io);
+
+    try primary(init, instance, null);
+}
+
+fn mode_of(arguments: std.process.Args) Mode {
+    assert(arguments.vector.len > 0);
+
+    const vector = arguments.vector;
+
+    if (vector.len < 2) return .launch;
+
+    return mode_of_argument(std.mem.span(vector[1]));
+}
+
+fn mode_of_argument(argument: []const u8) Mode {
+    assert(argument.len <= std.math.maxInt(u32));
+
+    if (std.mem.eql(u8, argument, channel.window_argument)) return .window;
+    if (std.mem.eql(u8, argument, background_argument)) return .background;
+
+    return .launch;
+}
+
+fn primary(
+    init: *const std.process.Init,
+    instance: ?*const umbra.Instance,
+    activation: ?[]const u8,
+) !void {
+    if (instance) |claimed| assert(claimed.lock != null);
+    if (activation) |token| assert(token.len <= activation_token_bytes_max);
+
+    const static = struct {
+        var core: Core = undefined;
+    };
+
+    const core = &static.core;
+
+    try core.init(init.gpa, init.io, init.environ_map, instance);
+    defer core.deinit();
+
+    if (activation) |token| core.host.show(init.io, token);
+
+    assert(!core.host.is_stopping());
+
+    core.run();
+}
+
+fn run(app: *App, application: *Application, view: *View, window: Widget) !void {
+    assert(app.host.waker != null);
+    assert(application.tree.is_live(window));
+
+    if (!try app.step(application, view, window, true)) return;
+
     var frame_index: u64 = 0;
 
     while (frame_index < frame_count_max) : (frame_index += 1) {
-        assert(open.*);
+        try application.dispatch(.{ .timeout = null });
 
-        const nanoseconds = window.beginWait(interrupted);
+        var changed = false;
+        var closed = false;
 
-        try window.begin(nanoseconds);
-        try sdl.addAllEvents(window);
+        for (0..ghost.limits.events_max) |_| {
+            const event = application.next() orelse break;
 
-        const outcome = app.frame();
-        const drifted = !std.meta.eql(window.rect_pixels.size(), sdl.pixelSize());
-        const presented = pacing.present(outcome, drifted);
-        if (!presented) dvui.refresh(null, @src(), null);
+            switch (handle_event(app, application, view, event)) {
+                .changed => changed = true,
+                .close => closed = true,
+                .unchanged => {},
+            }
+        }
 
-        const end_micros = try window.end(.{ .manage_backend = presented, .show_toasts = true });
-
-        if (outcome == .quit) return;
-        if (!open.*) return;
-
-        interrupted = try sdl.waitEventTimeout(window.waitTime(end_micros));
+        if (closed) return;
+        if (!try app.step(application, view, window, changed)) return;
     }
 }
 
-fn schedule_refresh(snapshot: *const Snapshot) void {
-    const id = dvui.currentWindow().data().id;
-    const busy = snapshot.pending != null or snapshot.progress() != null;
-    const animated = busy or snapshot.log.reading();
+fn scheme_initial(app: *const App, application: *const Application, io: std.Io) ?Scheme {
+    const saved = if (app.appearance) |*found| scheme_load(io, found) else null;
 
-    if (animated) {
-        dvui.refresh(null, @src(), id);
-    } else {
-        if (dvui.timerDoneOrNone(id)) dvui.timer(id, refresh_micros);
+    if (saved) |found| return found;
+    if (application.appearance.color_scheme != null) return null;
+
+    return scheme_fallback;
+}
+
+fn scheme_initial_apply(app: *const App, application: *Application, io: std.Io) !void {
+    assert(app.host.waker == null);
+
+    if (scheme_initial(app, application, io)) |scheme| {
+        try application.color_scheme_set(theme.color_scheme_of(scheme));
+
+        assert(theme.scheme_of(application.color_scheme_of()) == scheme);
+    }
+
+    if (application.color_scheme_of() == .dark) {
+        assert(std.meta.eql(application.theme.palette.window, theme.night));
     }
 }
 
@@ -825,46 +726,177 @@ fn scheme_load(io: std.Io, appearance: *const Appearance) ?Scheme {
     };
 }
 
-fn scheme_preferred(sdl: *Backend) ?Scheme {
-    const preferred = sdl.backend().preferredColorScheme() orelse return null;
+fn size_initial(last: ?Geometry) ghost.Size {
+    if (last) |found| assert(found.width > 0);
+    if (last) |found| assert(found.height > 0);
 
-    return switch (preferred) {
-        .dark => .dark,
-        .light => .light,
+    const found = last orelse return .{
+        .width = view_module.window_width_default,
+        .height = view_module.window_height_default,
     };
-}
 
-fn set_hint(comptime hint: Hint) void {
-    comptime assert(std.mem.startsWith(u8, hint.name, "SDL_"));
-    comptime assert(hint.value.len > 0);
-
-    if (c.SDL_SetHint(hint.name, hint.value)) return;
-
-    log.warn("the SDL hint {s} was not set: {s}", .{ hint.name, c.SDL_GetError() });
-}
-
-fn x11_window(window: *c.SDL_Window) ?X11Window {
-    const properties = c.SDL_GetWindowProperties(window);
-
-    const pointer = c.SDL_GetPointerProperty(
-        properties,
-        c.SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
-        null,
+    const width = std.math.clamp(
+        found.width,
+        view_module.window_width_min,
+        @as(i32, @intCast(view_module.capacity.width_max)),
     );
 
-    const display: *x11.Display = @ptrCast(pointer orelse return null);
-    const number = c.SDL_GetNumberProperty(properties, c.SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
-    if (number <= 0) return null;
+    const height = std.math.clamp(
+        found.height,
+        view_module.window_height_min,
+        @as(i32, @intCast(view_module.capacity.height_max)),
+    );
 
-    assert(number <= std.math.maxInt(u32));
+    assert(width >= view_module.window_width_min);
+    assert(height >= view_module.window_height_min);
 
-    return .{ .display = display, .window = @intCast(number) };
+    return .{ .width = width, .height = height };
 }
 
-fn video_wayland() bool {
-    const name = c.SDL_GetCurrentVideoDriver() orelse return false;
+fn window_reader_run(app: *App, input: *std.Io.File.Reader) void {
+    assert(app.session.listener != null);
 
-    return std.mem.eql(u8, std.mem.span(name), "wayland");
+    const Received = struct {
+        var message: ToWindow = undefined;
+    };
+
+    var round: u64 = 0;
+
+    while (round < message_round_max) : (round += 1) {
+        channel.receive(ToWindow, &input.interface, &Received.message) catch |err| {
+            log.debug("the tray process stopped talking: {t}", .{err});
+
+            break;
+        };
+
+        window_receive(app, &Received.message);
+    }
+
+    app.host.quit();
+}
+
+fn window_receive(app: *App, message: *const ToWindow) void {
+    assert(app.session.listener != null);
+    assert(app.link.buffer.len > 0);
+
+    switch (message.*) {
+        .close => app.host.quit(),
+        .raise => |*token| app.host.show(app.io, token.slice()),
+        .sign_in => app.host.sign_in(),
+        .snapshot => |*snapshot| app.session.replace(app.io, snapshot),
+        .start => log.warn("the window received a second start", .{}),
+    }
+}
+
+fn window_session(app: *App, desktop: *const Desktop, last: ?Geometry) !void {
+    assert(app.host.waker == null);
+
+    if (last) |found| assert(found.width > 0);
+
+    const static = struct {
+        var application: Application = undefined;
+        var font_storage: theme.FontStorage = undefined;
+        var icon_buffer: IconBuffer = undefined;
+        var icon_scratch: ghost.png.Scratch = undefined;
+        var view: View = undefined;
+    };
+
+    const application = &static.application;
+    const view = &static.view;
+    const fonts = theme.fonts_load(desktop.io, &static.font_storage);
+
+    try application.init(&desktop.environ, .{
+        .font = fonts.regular,
+        .font_faces = fonts.faces,
+        .color_scheme = null,
+        .palette = theme.palette_overrides,
+        .platform = .{ .display = if (desktop.gnome) .x11 else .automatic },
+    });
+
+    defer application.deinit();
+
+    try scheme_initial_apply(app, application, desktop.io);
+
+    const size = size_initial(last);
+
+    const flags: ghost.WindowFlags = .{
+        .frame = .framed,
+        .stacking = .normal,
+        .maximize_button = if (desktop.gnome) .absent else .shown,
+    };
+
+    const window = try application.window_open(.{
+        .title = "Solopass",
+        .application = "solopass",
+        .width = @intCast(size.width),
+        .height = @intCast(size.height),
+        .orientation = .vertical,
+        .margins = view_module.window_margins,
+        .spacing = 0,
+        .icon = icon_decode(&static.icon_scratch, &static.icon_buffer),
+        .flags = flags,
+        .visibility = .hidden,
+    });
+
+    try view.init(application, window);
+
+    if (last) |found| {
+        application.window_move(window, .{ .column = found.left, .row = found.top }) catch |err| {
+            log.warn("the window did not take its last position: {t}", .{err});
+        };
+    }
+
+    var waker_box: WakerBox = .{ .waker = application.waker() };
+
+    app.host.attach(.{ .context = &waker_box, .wake = WakerBox.wake });
+    defer app.host.detach();
+
+    try run(app, application, view, window);
+
+    assert(app.host.waker != null);
+
+    if (geometry_of(application, window)) |found| app.send(&.{ .geometry = found });
+}
+
+fn window_start(init: *const std.process.Init) !void {
+    const static = struct {
+        var app: App = undefined;
+        var input: std.Io.File.Reader = undefined;
+        var input_buffer: [stream_buffer_bytes]u8 = undefined;
+        var message: ToWindow = undefined;
+        var output: std.Io.File.Writer = undefined;
+        var output_buffer: [stream_buffer_bytes]u8 = undefined;
+    };
+
+    const io = init.io;
+
+    static.input = std.Io.File.stdin().readerStreaming(io, &static.input_buffer);
+    static.output = std.Io.File.stdout().writerStreaming(io, &static.output_buffer);
+
+    try channel.receive(ToWindow, &static.input.interface, &static.message);
+    if (static.message != .start) return error.WindowStartMissing;
+
+    const app = &static.app;
+    const begin = static.message.start;
+
+    app.init(io, &static.output.interface, &begin);
+
+    try channel.receive(ToWindow, &static.input.interface, &static.message);
+
+    window_receive(app, &static.message);
+
+    const options: std.Thread.SpawnConfig = .{ .stack_size = reader_stack_bytes };
+    const reader = try std.Thread.spawn(options, window_reader_run, .{ app, &static.input });
+
+    reader.detach();
+
+    const desktop: Desktop = .{
+        .environ = init.minimal.environ,
+        .gnome = desktop_gnome(init.environ_map),
+        .io = io,
+    };
+
+    try window_session(app, &desktop, begin.geometry);
 }
 
 const testing = std.testing;
@@ -880,81 +912,46 @@ const two_accounts =
     "avery.quinn@example.com\tExampleNet\texamplenet.twingate.com\n" ++
     "brayden@example.com\tExample\texample.twingate.com\n";
 
+const sent_count_max: u32 = 8;
+
+fn test_app(app: *App, link: *std.Io.Writer) void {
+    assert(link.buffer.len > 0);
+
+    app.appearance = null;
+    app.autostart = null;
+    app.autostart_enabled = false;
+    app.host = .init(testing.io);
+    app.io = testing.io;
+    app.link = link;
+    app.log_open = false;
+    app.minute_timer = null;
+    app.snapshot = .initial;
+    app.session.init();
+    app.session.listen(testing.io, .{ .context = app, .notify = App.notify });
+
+    assert(app.session.listener != null);
+}
+
+fn test_sent(link: *std.Io.Writer, messages: *[sent_count_max]FromWindow) !u32 {
+    var reader: std.Io.Reader = .fixed(link.buffered());
+    var count: u32 = 0;
+
+    while (count < sent_count_max) : (count += 1) {
+        channel.receive(FromWindow, &reader, &messages[count]) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+    }
+
+    assert(count <= sent_count_max);
+
+    return count;
+}
+
 test main {
     const Main = fn (std.process.Init) u8;
 
     try testing.expect(@TypeOf(main) == Main);
-}
-
-test "new data and a size that moved mid-frame are laid out unseen once, a plain resize never" {
-    var pacing: Pacing = .initial;
-
-    try testing.expect(pacing.present(.present, false));
-    try testing.expect(!pacing.present(.layout, false));
-    try testing.expect(pacing.present(.present, false));
-    try testing.expect(!pacing.present(.present, true));
-    try testing.expect(pacing.present(.present, false));
-    try testing.expect(pacing.present(.quit, false));
-}
-
-test "a frame that is stale every time is still shown every other frame" {
-    var pacing: Pacing = .initial;
-    var shown: u32 = 0;
-
-    for (0..64) |index| {
-        if (pacing.present(.layout, index % 3 == 0)) shown += 1;
-    }
-
-    try testing.expectEqual(@as(u32, 32), shown);
-}
-
-test "a token waits for the window once, and the latest request's token wins" {
-    const io = testing.io;
-
-    var activation: Activation = .empty;
-    var buffer: [activation_token_bytes_max + 1]u8 = undefined;
-
-    try testing.expectEqualStrings("", activation.take(io, &buffer));
-
-    activation.store(io, "kwin-17");
-    activation.store(io, "gnome-shell/Solopass/2541-0-fedora_TIME51234");
-
-    const token = activation.take(io, &buffer);
-
-    try testing.expectEqualStrings("gnome-shell/Solopass/2541-0-fedora_TIME51234", token);
-    try testing.expectEqual(@as(u8, 0), token.ptr[token.len]);
-    try testing.expectEqualStrings("", activation.take(io, &buffer));
-
-    const longest: [activation_token_bytes_max]u8 = @splat('t');
-
-    activation.store(io, &longest);
-
-    try testing.expectEqualStrings(&longest, activation.take(io, &buffer));
-
-    activation.store(io, "kwin-17");
-    activation.store(io, "");
-
-    try testing.expectEqualStrings("", activation.take(io, &buffer));
-}
-
-test "only Wayland with a token raises by the token, through SDL while still hidden" {
-    for ([_]bool{ false, true }) |hidden| {
-        for ([_]bool{ false, true }) |token| {
-            const server = Raise.choose(.{ .hidden = hidden, .token = token, .wayland = false });
-
-            try testing.expectEqual(Raise.request, server);
-        }
-
-        const bare = Raise.choose(.{ .hidden = hidden, .token = false, .wayland = true });
-
-        try testing.expectEqual(Raise.request, bare);
-    }
-
-    const opening = Raise.choose(.{ .hidden = true, .token = true, .wayland = true });
-    const raising = Raise.choose(.{ .hidden = false, .token = true, .wayland = true });
-
-    try testing.expectEqual(Raise.token_with_show, opening);
-    try testing.expectEqual(Raise.token_now, raising);
 }
 
 test "a desktop list is GNOME only when one of its entries is exactly GNOME" {
@@ -985,50 +982,49 @@ test "a desktop list is GNOME only when one of its entries is exactly GNOME" {
 test "a report names its prefix and error, or the prefix alone once both overflow" {
     testing.log_level = .err;
 
-    const io = testing.io;
-
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.session.init();
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
     app.report("Start at login could not be turned off", error.AccessDenied);
-
-    const message = &app.session.snapshot.message;
-
-    try testing.expectEqualStrings(
-        "Start at login could not be turned off: AccessDenied.",
-        message.text.slice(),
-    );
-
-    try testing.expectEqual(Snapshot.Message.Kind.failure, message.kind);
-    try testing.expectEqual(@as(u64, 1), message.generation);
 
     const prefix_long: [message_bytes_max - 1]u8 = @splat('x');
 
     app.report(&prefix_long, error.AccessDenied);
 
-    try testing.expectEqualStrings(prefix_long ++ ".", message.text.slice());
-    try testing.expectEqual(@as(u64, 2), message.generation);
+    var messages: [sent_count_max]FromWindow = undefined;
+
+    try testing.expectEqual(@as(u32, 2), try test_sent(&link, &messages));
+
+    try testing.expectEqualStrings(
+        "Start at login could not be turned off: AccessDenied.",
+        messages[0].message.text.slice(),
+    );
+
+    try testing.expectEqual(Snapshot.Message.Kind.failure, messages[0].message.kind);
+    try testing.expectEqualStrings(prefix_long ++ ".", messages[1].message.text.slice());
 }
 
-test "the start at login switch reports a desktop without autostart and removes an entry" {
-    const io = testing.io;
-
+test "the start at login switch reports a missing systemd folder, a missing service, and a toggle" {
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.autostart = null;
-    app.autostart_enabled = false;
-    app.session.init();
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
     app.set_autostart(true);
 
-    const message = &app.session.snapshot.message;
+    var messages: [sent_count_max]FromWindow = undefined;
+
+    try testing.expectEqual(@as(u32, 1), try test_sent(&link, &messages));
 
     try testing.expectEqualStrings(
         "Start at login is unavailable on this desktop.",
-        message.text.slice(),
+        messages[0].message.text.slice(),
     );
 
     try testing.expect(!app.autostart_enabled);
@@ -1036,52 +1032,68 @@ test "the start at login switch reports a desktop without autostart and removes 
     var temporary = testing.tmpDir(temporary_options);
     defer temporary.cleanup();
 
-    var buffer: [Autostart.path_bytes_max]u8 = undefined;
+    var path: [Autostart.path_bytes_max]u8 = undefined;
 
-    const length = try temporary.dir.realPath(io, &buffer);
-    const directory = try std.mem.print(buffer[length..], "{s}/autostart", .{buffer[0..length]});
-    const autostart = try Autostart.init(directory);
+    const length = try temporary.dir.realPath(testing.io, &path);
+    const directory = try std.mem.print(path[length..], "{s}/systemd", .{path[0..length]});
 
-    try autostart.enable(io, "/usr/bin/solopass");
+    app.autostart = try Autostart.init(directory, .none);
+    app.set_autostart(true);
 
-    app.autostart = autostart;
-    app.autostart_enabled = true;
-    app.set_autostart(false);
+    try testing.expectEqual(@as(u32, 2), try test_sent(&link, &messages));
+
+    try testing.expectEqualStrings(
+        "Start at login needs the Solopass service installed.",
+        messages[1].message.text.slice(),
+    );
 
     try testing.expect(!app.autostart_enabled);
-    try testing.expect(!autostart.is_enabled(io));
-    try testing.expectEqual(@as(u64, 1), message.generation);
+
+    try temporary.dir.createDirPath(testing.io, "systemd/user");
+
+    try temporary.dir.writeFile(testing.io, .{
+        .sub_path = "systemd/user/solopass.service",
+        .data = "[Unit]\n",
+    });
 
     app.set_autostart(true);
 
-    try testing.expect(app.autostart_enabled != (message.generation > 1));
+    try testing.expect(app.autostart_enabled);
+    try testing.expect(app.autostart.?.is_enabled(testing.io));
+
+    app.set_autostart(false);
+
+    try testing.expect(!app.autostart_enabled);
+    try testing.expect(!app.autostart.?.is_enabled(testing.io));
+    try testing.expectEqual(@as(u32, 2), try test_sent(&link, &messages));
 }
 
 test "a theme saves to the appearance, or reports a desktop without a configuration directory" {
-    const io = testing.io;
-
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.appearance = null;
-    app.session.init();
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
     app.save_scheme(.light);
 
-    const message = &app.session.snapshot.message;
+    var messages: [sent_count_max]FromWindow = undefined;
+
+    try testing.expectEqual(@as(u32, 1), try test_sent(&link, &messages));
 
     try testing.expectEqualStrings(
         "Solopass has no configuration directory to save the theme in.",
-        message.text.slice(),
+        messages[0].message.text.slice(),
     );
 
     var temporary = testing.tmpDir(temporary_options);
     defer temporary.cleanup();
 
-    var buffer: [Appearance.path_bytes_max]u8 = undefined;
+    var path: [Appearance.path_bytes_max]u8 = undefined;
 
-    const length = try temporary.dir.realPath(io, &buffer);
-    const directory = try std.mem.print(buffer[length..], "{s}/solopass", .{buffer[0..length]});
+    const length = try temporary.dir.realPath(testing.io, &path);
+    const directory = try std.mem.print(path[length..], "{s}/solopass", .{path[0..length]});
     const appearance = try Appearance.init(directory);
 
     app.appearance = appearance;
@@ -1089,10 +1101,10 @@ test "a theme saves to the appearance, or reports a desktop without a configurat
     for ([_]Scheme{ .light, .dark }) |scheme| {
         app.save_scheme(scheme);
 
-        try testing.expectEqual(@as(?Scheme, scheme), scheme_load(io, &appearance));
+        try testing.expectEqual(@as(?Scheme, scheme), scheme_load(testing.io, &appearance));
     }
 
-    try testing.expectEqual(@as(u64, 1), message.generation);
+    try testing.expectEqual(@as(u32, 1), try test_sent(&link, &messages));
 }
 
 test "a missing or unreadable appearance reads as no saved scheme" {
@@ -1119,87 +1131,125 @@ test "a missing or unreadable appearance reads as no saved scheme" {
 }
 
 test "an account switch submits the email of its row and ignores a row past the list" {
-    const io = testing.io;
-
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.session.init();
-    app.snapshot = .initial;
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
     app.snapshot.accounts.set(two_accounts);
     app.switch_account(1);
-
-    const second = app.session.take(io) orelse return error.CommandMissing;
-
-    try testing.expectEqual(Action.switch_account, second.action);
-    try testing.expectEqualStrings("brayden@example.com", second.account.slice());
-
-    app.session.finish(io);
     app.switch_account(2);
-
-    try testing.expect(app.session.take(io) == null);
-
     app.switch_account(0);
 
-    const first = app.session.take(io) orelse return error.CommandMissing;
+    var messages: [sent_count_max]FromWindow = undefined;
 
-    try testing.expectEqualStrings("avery.quinn@example.com", first.account.slice());
+    try testing.expectEqual(@as(u32, 2), try test_sent(&link, &messages));
+    try testing.expectEqual(Action.switch_account, messages[0].submit.action);
+    try testing.expectEqualStrings("brayden@example.com", messages[0].submit.account.slice());
+    try testing.expectEqualStrings("avery.quinn@example.com", messages[1].submit.account.slice());
 }
 
 test "a sign-in with no page to open asks the worker to start one, once and only while idle" {
-    const io = testing.io;
-
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.session.init();
-    app.snapshot = .initial;
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
     app.snapshot.observed = true;
     app.snapshot.status = .offline;
-    app.sign_in();
 
-    try testing.expect(app.session.take(io) == null);
+    try testing.expectEqual(@as(?[]const u8, null), app.sign_in_prepare());
+
+    var messages: [sent_count_max]FromWindow = undefined;
+
+    try testing.expectEqual(@as(u32, 0), try test_sent(&link, &messages));
 
     app.snapshot.status = .online;
     app.snapshot.locked = true;
-    app.sign_in();
 
-    const command = app.session.take(io) orelse return error.CommandMissing;
+    try testing.expectEqual(@as(?[]const u8, null), app.sign_in_prepare());
 
-    try testing.expectEqual(Action.sign_in, command.action);
+    try testing.expectEqual(@as(u32, 1), try test_sent(&link, &messages));
+    try testing.expectEqual(Action.sign_in, messages[0].submit.action);
 
     app.snapshot.pending = .sign_in;
-    app.sign_in();
 
-    try testing.expect(app.session.take(io) == null);
+    try testing.expectEqual(@as(?[]const u8, null), app.sign_in_prepare());
+
+    try testing.expectEqual(@as(u32, 1), try test_sent(&link, &messages));
 }
 
 test "the service log opens with a read, reads again on refresh, and closes without one" {
-    const io = testing.io;
-
     const app = try testing.allocator.create(App);
     defer testing.allocator.destroy(app);
 
-    app.io = io;
-    app.log_open = false;
-    app.session.init();
-    app.show_log(true);
+    var buffer: [sent_count_max * @sizeOf(FromWindow)]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
 
-    const service_log = &app.session.snapshot.log;
+    test_app(app, &link);
+    app.show_log(true);
 
     try testing.expect(app.log_open);
-    try testing.expect(service_log.reading());
-    try testing.expectEqual(@as(u64, 1), service_log.requested);
 
     app.show_log(true);
-
-    try testing.expectEqual(@as(u64, 2), service_log.requested);
-
     app.show_log(false);
 
+    var messages: [sent_count_max]FromWindow = undefined;
+
     try testing.expect(!app.log_open);
-    try testing.expectEqual(@as(u64, 2), service_log.requested);
-    try testing.expectEqual(@as(?u64, 2), app.session.log_request(io));
+    try testing.expectEqual(@as(u32, 2), try test_sent(&link, &messages));
+    try testing.expect(messages[0] == .log);
+    try testing.expect(messages[1] == .log);
+}
+
+test "the window process takes a snapshot, a raise, a sign-in, and a close" {
+    const app = try testing.allocator.create(App);
+    defer testing.allocator.destroy(app);
+
+    const Messages = struct {
+        var snapshot: ToWindow = undefined;
+    };
+
+    var buffer: [64]u8 = undefined;
+    var link: std.Io.Writer = .fixed(&buffer);
+
+    test_app(app, &link);
+
+    Messages.snapshot = .{ .snapshot = .initial };
+    Messages.snapshot.snapshot.generation = 7;
+    Messages.snapshot.snapshot.status = .online;
+    window_receive(app, &Messages.snapshot);
+
+    try testing.expect(app.session.copy(testing.io, &app.snapshot));
+    try testing.expectEqual(@as(u64, 7), app.snapshot.generation);
+
+    var token: channel.Token = .empty;
+
+    token.set("kwin-1");
+    window_receive(app, &.{ .raise = token });
+
+    var token_buffer: [activation_token_bytes_max + 1]u8 = undefined;
+
+    try testing.expectEqualStrings("kwin-1", app.host.activation.take(testing.io, &token_buffer));
+
+    window_receive(app, &.sign_in);
+
+    try testing.expect(app.host.signing_in.load(.acquire));
+    try testing.expect(!app.host.quitting.load(.acquire));
+
+    window_receive(app, &.close);
+
+    try testing.expect(app.host.quitting.load(.acquire));
+}
+
+test "the first argument picks the window, the background, or a launch, and only as itself" {
+    try testing.expectEqual(Mode.window, mode_of_argument("--window"));
+    try testing.expectEqual(Mode.background, mode_of_argument("--background"));
+    try testing.expectEqual(Mode.launch, mode_of_argument("--windowed"));
+    try testing.expectEqual(Mode.launch, mode_of_argument("--background-only"));
+    try testing.expectEqual(Mode.launch, mode_of_argument(""));
 }

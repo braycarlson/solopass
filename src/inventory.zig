@@ -1,36 +1,59 @@
 const std = @import("std");
 
+const json = @import("json");
+
 const Twingate = @import("twingate.zig").Twingate;
 
 const assert = std.debug.assert;
 
-const Allocator = std.mem.Allocator;
-
 pub const Inventory = struct {
     resources: []const Resource = &.{},
 
+    const Flow = enum {
+        locked,
+        pending,
+        signed,
+    };
+
     pub const Resource = struct {
-        auth_expires_at: i64 = 0,
-        auth_flow_id: []const u8 = "",
-        auth_state: []const u8 = "",
+        authentication_expires_at: i64 = 0,
+        authentication_flow_id: []const u8 = "",
+        authentication_state: []const u8 = "",
         name: []const u8 = "",
+
+        pub const json = .{
+            .authentication_expires_at = "auth_expires_at",
+            .authentication_flow_id = "auth_flow_id",
+            .authentication_state = "auth_state",
+        };
     };
 
     pub const Verdict = union(enum) {
         empty,
         locked: []const u8,
+        pending,
         settled,
-    };
 
-    pub const ParseError = std.json.ParseError(std.json.Scanner);
+        pub fn is_locked(decision: Verdict) bool {
+            return switch (decision) {
+                .empty, .settled => false,
+                .locked, .pending => true,
+            };
+        }
+    };
 
     pub const scratch_bytes_max: u32 = 64 * 1024;
 
-    pub fn parse(allocator: Allocator, text: []const u8) ParseError!Inventory {
+    pub fn parse(region: *json.Region, text: []const u8) json.DecodeError!Inventory {
         assert(text.len <= Twingate.output_bytes_max);
 
-        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const inventory = try std.json.parseFromSliceLeaky(Inventory, allocator, text, options);
+        region.reset();
+
+        var inventory: Inventory = .{};
+
+        const options: json.DecodeOptions = .{ .diagnostic = null, .unknown_members = .ignored };
+
+        try json.decode(Inventory, region, text, &inventory, options);
 
         assert(inventory.resources.len <= text.len);
 
@@ -42,28 +65,47 @@ pub const Inventory = struct {
 
         if (inventory.resources.len == 0) return .empty;
 
-        for (inventory.resources) |resource| {
-            if (resource.auth_flow_id.len == 0) continue;
-            if (!Twingate.is_resource(resource.name)) continue;
-            if (inventory.settles(resource.auth_flow_id, now_seconds)) continue;
+        var pending = false;
 
-            return .{ .locked = resource.name };
+        for (inventory.resources) |resource| {
+            if (resource.authentication_flow_id.len == 0) continue;
+
+            const flow = inventory.flow_of(resource.authentication_flow_id, now_seconds);
+
+            switch (flow) {
+                .locked => {
+                    if (Twingate.is_resource(resource.name)) return .{ .locked = resource.name };
+                },
+                .pending => pending = true,
+                .signed => {},
+            }
         }
+
+        if (pending) return .pending;
 
         return .settled;
     }
 
-    fn settles(inventory: *const Inventory, flow: []const u8, now_seconds: i64) bool {
-        assert(flow.len > 0);
+    fn flow_of(inventory: *const Inventory, flow_id: []const u8, now_seconds: i64) Flow {
+        assert(flow_id.len > 0);
         assert(inventory.resources.len > 0);
 
+        var member_count: u32 = 0;
+        var pending = false;
+
         for (inventory.resources) |resource| {
-            if (!std.mem.eql(u8, resource.auth_flow_id, flow)) continue;
-            if (std.mem.eql(u8, resource.auth_state, state_pending)) return true;
-            if (resource.auth_expires_at > now_seconds) return true;
+            if (!std.mem.eql(u8, resource.authentication_flow_id, flow_id)) continue;
+            if (resource.authentication_expires_at > now_seconds) return .signed;
+            if (std.mem.eql(u8, resource.authentication_state, state_pending)) pending = true;
+
+            member_count += 1;
         }
 
-        return false;
+        assert(member_count > 0);
+
+        if (pending) return .pending;
+
+        return .locked;
     }
 };
 
@@ -78,11 +120,19 @@ const resource_count_max: u32 = 8;
 const signed_seconds: i64 = 1_794_966_722;
 const text_bytes_max: u32 = 4 * 1024;
 
-const stringify_options: std.json.Stringify.Options = .{
-    .emit_null_optional_fields = true,
-    .emit_strings_as_arrays = false,
-    .escape_unicode = false,
-    .whitespace = .minified,
+const Pair = struct {
+    actual: *const Inventory.Resource,
+    expected: *const Inventory.Resource,
+};
+
+const encode_options: json.EncodeOptions = .{ .null_members = .omitted };
+
+const writer_options: json.Writer.Options = .{
+    .indent = 4,
+    .layout = .compact,
+    .non_finite = .refused,
+    .notation = .ecmascript,
+    .utf8 = .trusted,
 };
 
 const listed =
@@ -108,9 +158,9 @@ fn verdict_from(text: []const u8, now: i64) !Inventory.Verdict {
     assert(now > 0);
 
     var scratch: [Inventory.scratch_bytes_max]u8 = undefined;
-    var fixed_buffer: std.heap.FixedBufferAllocator = .init(&scratch);
+    var region: json.Region = .init(&scratch);
 
-    const inventory = try Inventory.parse(fixed_buffer.allocator(), text);
+    const inventory = try Inventory.parse(&region, text);
 
     return inventory.verdict(now);
 }
@@ -119,14 +169,28 @@ fn verdict_of(resources: []const Inventory.Resource, now: i64) !Inventory.Verdic
     assert(resources.len <= resource_count_max);
     assert(now > 0);
 
-    var text: [text_bytes_max]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&text);
-
     const inventory: Inventory = .{ .resources = resources };
 
-    try std.json.Stringify.value(inventory, stringify_options, &writer);
+    var text: [text_bytes_max]u8 = undefined;
 
-    return verdict_from(writer.buffered(), now);
+    return verdict_from(try inventory_write(&text, &inventory), now);
+}
+
+fn inventory_write(text: *[text_bytes_max]u8, inventory: *const Inventory) ![]const u8 {
+    assert(inventory.resources.len <= resource_count_max);
+
+    var sink: std.Io.Writer = .fixed(text);
+    var writer: json.Writer = .init(&sink, writer_options);
+
+    try json.encode(Inventory, &writer, inventory, encode_options);
+
+    writer.finish();
+
+    const written = sink.buffered();
+
+    assert(written.len > 0);
+
+    return written;
 }
 
 fn expect_locked(expected: []const u8, verdict: Inventory.Verdict) !void {
@@ -140,32 +204,62 @@ test Inventory {
     try expect_locked("Greenfield Compute Network", try verdict_from(listed, instant_seconds));
 }
 
-test "a policy with one resource signed in or signing in settles every resource it covers" {
-    const pending = [_]Inventory.Resource{
-        .{ .auth_flow_id = flow_wiki, .auth_state = "pending", .name = "Wiki" },
-        .{ .auth_flow_id = flow_wiki, .auth_state = "none", .name = "Grafana" },
-    };
-
+test "a policy with one resource signed in settles every resource it covers" {
     const signed = [_]Inventory.Resource{
-        .{ .auth_flow_id = flow_wiki, .auth_state = "none", .name = "Grafana" },
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "none", .name = "Grafana" },
         .{
-            .auth_expires_at = signed_seconds,
-            .auth_flow_id = flow_wiki,
-            .auth_state = "none",
+            .authentication_expires_at = signed_seconds,
+            .authentication_flow_id = flow_wiki,
+            .authentication_state = "none",
             .name = "Wiki",
         },
     };
 
-    try testing.expectEqual(Inventory.Verdict.settled, try verdict_of(&pending, instant_seconds));
+    const renewing = [_]Inventory.Resource{
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "pending", .name = "Wiki" },
+        .{
+            .authentication_expires_at = signed_seconds,
+            .authentication_flow_id = flow_wiki,
+            .authentication_state = "none",
+            .name = "Grafana",
+        },
+    };
+
+    const verdict = try verdict_of(&renewing, instant_seconds);
+
     try testing.expectEqual(Inventory.Verdict.settled, try verdict_of(&signed, instant_seconds));
+    try testing.expectEqual(Inventory.Verdict.settled, verdict);
+    try testing.expect(!verdict.is_locked());
+}
+
+test "a policy still signing in stays locked, behind a policy whose sign-in never started" {
+    const pending = [_]Inventory.Resource{
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "pending", .name = "Wiki" },
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "none", .name = "Grafana" },
+    };
+
+    const behind = [_]Inventory.Resource{
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "pending", .name = "Wiki" },
+        .{
+            .authentication_flow_id = flow_compute,
+            .authentication_state = "none",
+            .name = "Build cache",
+        },
+    };
+
+    const verdict = try verdict_of(&pending, instant_seconds);
+
+    try testing.expectEqual(Inventory.Verdict.pending, verdict);
+    try testing.expect(verdict.is_locked());
+    try expect_locked("Build cache", try verdict_of(&behind, instant_seconds));
 }
 
 test "a sign-in that has expired locks its resources again" {
     const expired = [_]Inventory.Resource{
         .{
-            .auth_expires_at = instant_seconds - 60,
-            .auth_flow_id = flow_wiki,
-            .auth_state = "none",
+            .authentication_expires_at = instant_seconds - 60,
+            .authentication_flow_id = flow_wiki,
+            .authentication_state = "none",
             .name = "Wiki",
         },
     };
@@ -175,8 +269,8 @@ test "a sign-in that has expired locks its resources again" {
 
 test "a resource no policy protects never asks for a sign-in" {
     const unprotected = [_]Inventory.Resource{
-        .{ .auth_state = "none", .name = "Wiki" },
-        .{ .auth_state = "none", .name = "Grafana" },
+        .{ .authentication_state = "none", .name = "Wiki" },
+        .{ .authentication_state = "none", .name = "Grafana" },
     };
 
     const verdict = try verdict_of(&unprotected, instant_seconds);
@@ -187,14 +281,18 @@ test "a resource no policy protects never asks for a sign-in" {
 test "the first unsettled policy names its first resource the cli can pass as an argument" {
     const mixed = [_]Inventory.Resource{
         .{
-            .auth_expires_at = signed_seconds,
-            .auth_flow_id = flow_wiki,
-            .auth_state = "none",
+            .authentication_expires_at = signed_seconds,
+            .authentication_flow_id = flow_wiki,
+            .authentication_state = "none",
             .name = "Wiki",
         },
-        .{ .auth_flow_id = flow_compute, .auth_state = "none", .name = "-h" },
-        .{ .auth_flow_id = flow_compute, .auth_state = "none", .name = "Build cache" },
-        .{ .auth_flow_id = flow_wiki, .auth_state = "none", .name = "Grafana" },
+        .{ .authentication_flow_id = flow_compute, .authentication_state = "none", .name = "-h" },
+        .{
+            .authentication_flow_id = flow_compute,
+            .authentication_state = "none",
+            .name = "Build cache",
+        },
+        .{ .authentication_flow_id = flow_wiki, .authentication_state = "none", .name = "Grafana" },
     };
 
     try expect_locked("Build cache", try verdict_of(&mixed, instant_seconds));
@@ -205,8 +303,8 @@ test "a list without resources is empty and output that is not the list is an er
 
     try testing.expectEqual(Inventory.Verdict.empty, try verdict_of(&none, instant_seconds));
     try testing.expectEqual(Inventory.Verdict.empty, try verdict_from("{}", instant_seconds));
-    try testing.expectError(error.SyntaxError, verdict_from("not connected\n", instant_seconds));
-    try testing.expectError(error.UnexpectedToken, verdict_from("[]", instant_seconds));
+    try testing.expectError(error.Malformed, verdict_from("not connected\n", instant_seconds));
+    try testing.expectError(error.Mismatch, verdict_from("[]", instant_seconds));
 }
 
 test "a written list reads back unchanged and its verdict holds for every policy" {
@@ -225,35 +323,41 @@ test "a written list reads back unchanged and its verdict holds for every policy
 
         for (resources[0..count]) |*resource| {
             resource.* = .{
-                .auth_expires_at = expiries[random.uintLessThan(u32, expiries.len)],
-                .auth_flow_id = flows[random.uintLessThan(u32, flows.len)],
-                .auth_state = states[random.uintLessThan(u32, states.len)],
+                .authentication_expires_at = expiries[random.uintLessThan(u32, expiries.len)],
+                .authentication_flow_id = flows[random.uintLessThan(u32, flows.len)],
+                .authentication_state = states[random.uintLessThan(u32, states.len)],
                 .name = names[random.uintLessThan(u32, names.len)],
             };
         }
 
         const written: Inventory = .{ .resources = resources[0..count] };
-
-        var writer: std.Io.Writer = .fixed(&text);
-
-        try std.json.Stringify.value(written, stringify_options, &writer);
+        const encoded = try inventory_write(&text, &written);
 
         var scratch: [Inventory.scratch_bytes_max]u8 = undefined;
-        var fixed_buffer: std.heap.FixedBufferAllocator = .init(&scratch);
+        var region: json.Region = .init(&scratch);
 
-        const read = try Inventory.parse(fixed_buffer.allocator(), writer.buffered());
+        const read = try Inventory.parse(&region, encoded);
 
         try testing.expectEqual(written.resources.len, read.resources.len);
 
-        for (written.resources, read.resources) |expected, actual| {
-            try testing.expectEqual(expected.auth_expires_at, actual.auth_expires_at);
-            try testing.expectEqualStrings(expected.auth_flow_id, actual.auth_flow_id);
-            try testing.expectEqualStrings(expected.auth_state, actual.auth_state);
-            try testing.expectEqualStrings(expected.name, actual.name);
+        for (written.resources, read.resources) |*expected, *actual| {
+            try expect_resource(&.{ .actual = actual, .expected = expected });
         }
 
         try expect_verdict_holds(&read, read.verdict(instant_seconds));
     }
+}
+
+fn expect_resource(pair: *const Pair) !void {
+    const actual = pair.actual;
+    const expected = pair.expected;
+
+    assert(expected.name.len > 0);
+
+    try testing.expectEqual(expected.authentication_expires_at, actual.authentication_expires_at);
+    try testing.expectEqualStrings(expected.authentication_flow_id, actual.authentication_flow_id);
+    try testing.expectEqualStrings(expected.authentication_state, actual.authentication_state);
+    try testing.expectEqualStrings(expected.name, actual.name);
 }
 
 fn expect_verdict_holds(inventory: *const Inventory, verdict: Inventory.Verdict) !void {
@@ -261,19 +365,31 @@ fn expect_verdict_holds(inventory: *const Inventory, verdict: Inventory.Verdict)
 
     try testing.expectEqual(inventory.resources.len == 0, verdict == .empty);
 
-    for (inventory.resources, 0..) |resource, index| {
-        if (resource.auth_flow_id.len == 0) continue;
-        if (!Twingate.is_resource(resource.name)) continue;
+    var pending = false;
 
-        var covered = false;
+    for (inventory.resources, 0..) |resource, index| {
+        if (resource.authentication_flow_id.len == 0) continue;
+
+        var signed = false;
+        var signing = false;
+
+        const flow_id = resource.authentication_flow_id;
 
         for (inventory.resources) |other| {
-            if (!std.mem.eql(u8, other.auth_flow_id, resource.auth_flow_id)) continue;
-            if (std.mem.eql(u8, other.auth_state, "pending")) covered = true;
-            if (other.auth_expires_at > instant_seconds) covered = true;
+            if (!std.mem.eql(u8, other.authentication_flow_id, flow_id)) continue;
+            if (std.mem.eql(u8, other.authentication_state, "pending")) signing = true;
+            if (other.authentication_expires_at > instant_seconds) signed = true;
         }
 
-        if (covered) continue;
+        if (signed) continue;
+
+        if (signing) {
+            pending = true;
+
+            continue;
+        }
+
+        if (!Twingate.is_resource(resource.name)) continue;
 
         try testing.expect(verdict == .locked);
         try testing.expectEqualStrings(resource.name, verdict.locked);
@@ -282,5 +398,48 @@ fn expect_verdict_holds(inventory: *const Inventory, verdict: Inventory.Verdict)
         return;
     }
 
-    if (inventory.resources.len > 0) try testing.expectEqual(Inventory.Verdict.settled, verdict);
+    if (inventory.resources.len == 0) return;
+
+    const expected: Inventory.Verdict = if (pending) .pending else .settled;
+
+    try testing.expectEqual(expected, verdict);
+}
+
+test "signing in to every policy unlocks a list, and starting every sign-in keeps it locked" {
+    const flows = [_][]const u8{ "", flow_wiki, flow_compute };
+    const names = [_][]const u8{ "Wiki", "Grafana", "-h", "Greenfield Compute Network" };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    var resources: [resource_count_max]Inventory.Resource = undefined;
+
+    for (0..512) |_| {
+        const random = prng.random();
+        const count = random.uintAtMost(u32, resource_count_max);
+
+        var guarded = false;
+
+        for (resources[0..count]) |*resource| {
+            resource.* = .{
+                .authentication_flow_id = flows[random.uintLessThan(u32, flows.len)],
+                .authentication_state = "pending",
+                .name = names[random.uintLessThan(u32, names.len)],
+            };
+
+            if (resource.authentication_flow_id.len > 0) guarded = true;
+        }
+
+        const list: Inventory = .{ .resources = resources[0..count] };
+        const started = list.verdict(instant_seconds);
+
+        for (resources[0..count]) |*resource| {
+            resource.authentication_expires_at = instant_seconds + 60;
+        }
+
+        const signed = list.verdict(instant_seconds);
+
+        try testing.expectEqual(guarded, started == .pending);
+        try testing.expectEqual(guarded, started.is_locked());
+        try testing.expectEqual(count == 0, signed == .empty);
+        try testing.expect(!signed.is_locked());
+    }
 }

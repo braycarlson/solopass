@@ -1,146 +1,195 @@
 const std = @import("std");
 
 const assert = std.debug.assert;
+const log = std.log.scoped(.autostart);
 
 const Dir = std.Io.Dir;
 
 pub const Autostart = struct {
-    directory_length: u32,
-    path: [path_bytes_max]u8,
-    path_length: u32,
+    link: [path_bytes_max]u8,
+    link_length: u32,
+    manager: Manager,
+    unit: [path_bytes_max]u8,
+    unit_length: u32,
 
     pub const DisableError = Dir.DeleteFileError;
 
-    pub const EnableError = error{ExecutableUnsafe} ||
+    pub const EnableError = error{ServiceMissing} ||
+        Dir.AccessError ||
         Dir.CreateDirPathError ||
-        Dir.WriteFileError;
+        Dir.SymLinkError;
 
     pub const InitError = error{NameTooLong};
 
+    pub const Manager = enum {
+        none,
+        user,
+    };
+
     pub const path_bytes_max: u32 = 1024;
 
-    pub fn init(directory: []const u8) InitError!Autostart {
+    pub fn init(directory: []const u8, manager: Manager) InitError!Autostart {
         assert(directory.len > 0);
         assert(directory[0] == '/');
 
-        if (directory.len > path_bytes_max - entry_suffix.len) return error.NameTooLong;
-
-        const length: u32 = @intCast(directory.len + entry_suffix.len);
+        if (directory.len > path_bytes_max - link_suffix.len) return error.NameTooLong;
 
         var autostart: Autostart = .{
-            .directory_length = @intCast(directory.len),
-            .path = undefined,
-            .path_length = length,
+            .link = undefined,
+            .link_length = @intCast(directory.len + link_suffix.len),
+            .manager = manager,
+            .unit = undefined,
+            .unit_length = @intCast(directory.len + unit_suffix.len),
         };
 
-        @memcpy(autostart.path[0..directory.len], directory);
-        @memcpy(autostart.path[directory.len..length], entry_suffix);
+        @memcpy(autostart.link[0..directory.len], directory);
+        @memcpy(autostart.link[directory.len..autostart.link_length], link_suffix);
+        @memcpy(autostart.unit[0..directory.len], directory);
+        @memcpy(autostart.unit[directory.len..autostart.unit_length], unit_suffix);
 
-        assert(std.mem.eql(u8, autostart.entry_directory(), directory));
-        assert(std.mem.endsWith(u8, autostart.entry_path(), entry_suffix));
+        assert(std.mem.endsWith(u8, autostart.link_path(), link_suffix));
+        assert(std.mem.endsWith(u8, autostart.unit_path(), unit_suffix));
 
         return autostart;
     }
 
     pub fn disable(autostart: *const Autostart, io: std.Io) DisableError!void {
-        const path = autostart.entry_path();
+        const path = autostart.link_path();
 
-        assert(std.mem.endsWith(u8, path, entry_suffix));
+        assert(std.mem.endsWith(u8, path, link_suffix));
 
         Dir.deleteFileAbsolute(io, path) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => {},
             else => return err,
         };
+
+        autostart.reload(io);
     }
 
-    pub fn enable(
-        autostart: *const Autostart,
-        io: std.Io,
-        executable: []const u8,
-    ) EnableError!void {
-        if (!is_safe(executable)) return error.ExecutableUnsafe;
+    pub fn enable(autostart: *const Autostart, io: std.Io) EnableError!void {
+        const link = autostart.link_path();
 
-        var buffer: [entry_bytes_max]u8 = undefined;
+        assert(std.mem.endsWith(u8, link, link_suffix));
 
-        const entry = render(&buffer, executable);
+        Dir.accessAbsolute(io, autostart.unit_path(), access_options) catch |err| switch (err) {
+            error.FileNotFound => return error.ServiceMissing,
+            else => return err,
+        };
 
-        assert(entry.len > template.len);
+        try Dir.cwd().createDirPath(io, autostart.wants_directory());
 
-        try Dir.cwd().createDirPath(io, autostart.entry_directory());
-        try Dir.cwd().writeFile(io, .{ .sub_path = autostart.entry_path(), .data = entry });
+        const flags: Dir.SymLinkFlags = .{ .is_directory = false };
+
+        Dir.cwd().symLink(io, link_target, link, flags) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+
+        autostart.reload(io);
     }
 
     pub fn is_enabled(autostart: *const Autostart, io: std.Io) bool {
-        const path = autostart.entry_path();
+        const path = autostart.link_path();
 
-        assert(std.mem.endsWith(u8, path, entry_suffix));
+        assert(std.mem.endsWith(u8, path, link_suffix));
 
-        Dir.accessAbsolute(io, path, .{ .follow_symlinks = true }) catch return false;
+        Dir.accessAbsolute(io, path, access_options) catch return false;
 
         return true;
     }
 
-    fn entry_directory(autostart: *const Autostart) []const u8 {
-        assert(autostart.directory_length > 0);
-        assert(autostart.directory_length < autostart.path_length);
+    fn link_path(autostart: *const Autostart) []const u8 {
+        assert(autostart.link_length > link_suffix.len);
+        assert(autostart.link_length <= path_bytes_max);
 
-        return autostart.path[0..autostart.directory_length];
+        return autostart.link[0..autostart.link_length];
     }
 
-    fn entry_path(autostart: *const Autostart) []const u8 {
-        assert(autostart.path_length > autostart.directory_length);
-        assert(autostart.path_length <= path_bytes_max);
+    fn reload(autostart: *const Autostart, io: std.Io) void {
+        assert(autostart.link_length > autostart.unit_length);
 
-        return autostart.path[0..autostart.path_length];
+        switch (autostart.manager) {
+            .none => {},
+            .user => {
+                const reloaded = systemctl(io, &.{ "systemctl", "--user", "daemon-reload" });
+
+                if (!reloaded) log.warn("the user manager did not reload its units", .{});
+            },
+        }
+    }
+
+    fn unit_path(autostart: *const Autostart) []const u8 {
+        assert(autostart.unit_length > unit_suffix.len);
+        assert(autostart.unit_length < autostart.link_length);
+
+        return autostart.unit[0..autostart.unit_length];
+    }
+
+    fn wants_directory(autostart: *const Autostart) []const u8 {
+        const link = autostart.link_path();
+        const length = link.len - unit_name.len - 1;
+
+        assert(link[length] == '/');
+        assert(length > autostart.unit_length - unit_suffix.len);
+
+        return link[0..length];
     }
 };
 
-const entry_bytes_max: u32 = 2048;
-const entry_name = "solopass.desktop";
-const entry_suffix = "/" ++ entry_name;
-const safe_punctuation = "/._+-";
+const access_options: Dir.AccessOptions = .{
+    .execute = false,
+    .follow_symlinks = true,
+    .read = false,
+    .write = false,
+};
 
-const template =
-    \\[Desktop Entry]
-    \\Type=Application
-    \\Name=Solopass
-    \\Comment=Twingate in the system tray
-    \\Exec={s}
-    \\Terminal=false
-    \\X-GNOME-Autostart-enabled=true
-    \\
-;
+const link_suffix = "/user/graphical-session.target.wants/" ++ unit_name;
+const link_target = "../" ++ unit_name;
+const unit_name = "solopass.service";
+const unit_suffix = "/user/" ++ unit_name;
 
 comptime {
-    assert(template.len + Autostart.path_bytes_max <= entry_bytes_max);
-    assert(entry_suffix.len < Autostart.path_bytes_max);
+    assert(link_suffix.len > unit_suffix.len);
+    assert(link_suffix.len < Autostart.path_bytes_max);
+    assert(std.mem.endsWith(u8, link_suffix, link_target[2..]));
 }
 
-fn is_safe(executable: []const u8) bool {
-    if (executable.len < 2) return false;
-    if (executable.len > Autostart.path_bytes_max) return false;
-    if (executable[0] != '/') return false;
+pub fn service_start(io: std.Io) bool {
+    const started = systemctl(io, &.{ "systemctl", "--user", "start", unit_name });
 
-    for (executable) |byte| {
-        if (std.ascii.isAlphanumeric(byte)) continue;
-        if (std.mem.findScalar(u8, safe_punctuation, byte) != null) continue;
+    if (!started) log.warn("the user manager did not start {s}", .{unit_name});
+
+    return started;
+}
+
+fn systemctl(io: std.Io, argv: []const []const u8) bool {
+    assert(argv.len > 2);
+    assert(std.mem.eql(u8, argv[0], "systemctl"));
+    assert(std.mem.eql(u8, argv[1], "--user"));
+
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stderr = .ignore,
+        .stdin = .ignore,
+        .stdout = .ignore,
+    }) catch |err| {
+        log.warn("systemctl did not run: {t}", .{err});
 
         return false;
-    }
-
-    return true;
-}
-
-fn render(buffer: *[entry_bytes_max]u8, executable: []const u8) []const u8 {
-    assert(is_safe(executable));
-
-    const entry = std.mem.print(buffer, template, .{executable}) catch |err| switch (err) {
-        error.NoSpaceLeft => unreachable,
     };
 
-    assert(std.mem.endsWith(u8, entry, "\n"));
+    const term = child.wait(io) catch |err| {
+        log.warn("systemctl did not finish: {t}", .{err});
 
-    return entry;
+        return false;
+    };
+
+    const succeeded = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+
+    return succeeded;
 }
 
 const testing = std.testing;
@@ -156,7 +205,18 @@ fn test_directory(temporary: *testing.TmpDir, buffer: *[Autostart.path_bytes_max
 
     assert(length > 0);
 
-    return std.mem.print(buffer[length..], "{s}/autostart", .{buffer[0..length]});
+    return std.mem.print(buffer[length..], "{s}/systemd", .{buffer[0..length]});
+}
+
+fn test_install(autostart: *const Autostart) !void {
+    const path = autostart.unit_path();
+    const directory = Dir.path.dirname(path).?;
+
+    assert(std.mem.endsWith(u8, path, unit_suffix));
+    assert(directory.len + 1 + unit_name.len == path.len);
+
+    try Dir.cwd().createDirPath(testing.io, directory);
+    try Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "[Unit]\n" });
 }
 
 test Autostart {
@@ -167,84 +227,73 @@ test Autostart {
 
     var buffer: [Autostart.path_bytes_max]u8 = undefined;
 
-    const autostart: Autostart = try .init(try test_directory(&temporary, &buffer));
+    const autostart: Autostart = try .init(try test_directory(&temporary, &buffer), .none);
 
-    try autostart.enable(io, "/usr/bin/solopass");
+    try test_install(&autostart);
+    try autostart.enable(io);
 
     try testing.expect(autostart.is_enabled(io));
 }
 
-test "the entry runs the executable it was given" {
-    var buffer: [entry_bytes_max]u8 = undefined;
-
-    const entry = render(&buffer, "/opt/solopass/bin/solopass");
-    const start = std.mem.find(u8, entry, "\nExec=").? + "\nExec=".len;
-    const end = std.mem.findScalarPos(u8, entry, start, '\n').?;
-
-    try testing.expectEqualStrings("/opt/solopass/bin/solopass", entry[start..end]);
-    try testing.expect(std.mem.startsWith(u8, entry, "[Desktop Entry]\nType=Application\n"));
-}
-
-test "an enable writes the entry and a disable removes it twice over" {
+test "an enable links the installed unit, and a disable removes the link twice over" {
     const io = testing.io;
 
     var temporary = testing.tmpDir(temporary_options);
     defer temporary.cleanup();
 
     var directory_buffer: [Autostart.path_bytes_max]u8 = undefined;
-    var entry_buffer: [entry_bytes_max]u8 = undefined;
-    var read_buffer: [entry_bytes_max]u8 = undefined;
+    var link_buffer: [Autostart.path_bytes_max]u8 = undefined;
 
     const directory = try test_directory(&temporary, &directory_buffer);
-    const autostart: Autostart = try .init(directory);
+    const autostart: Autostart = try .init(directory, .none);
+
+    try test_install(&autostart);
 
     try testing.expect(!autostart.is_enabled(io));
-    try autostart.enable(io, "/usr/local/bin/solopass");
+    try autostart.enable(io);
+    try autostart.enable(io);
     try testing.expect(autostart.is_enabled(io));
 
-    const written = try Dir.cwd().readFile(io, autostart.entry_path(), &read_buffer);
-    const expected = render(&entry_buffer, "/usr/local/bin/solopass");
+    const length = try Dir.cwd().readLink(io, autostart.link_path(), &link_buffer);
 
-    try testing.expectEqualStrings(expected, written);
+    try testing.expectEqualStrings(link_target, link_buffer[0..length]);
+
     try autostart.disable(io);
     try testing.expect(!autostart.is_enabled(io));
     try autostart.disable(io);
+    try testing.expect(!autostart.is_enabled(io));
 }
 
-test "an executable path that a desktop entry would misread is refused" {
+test "an enable without the installed unit is refused and links nothing" {
     const io = testing.io;
 
-    const unsafe = [_][]const u8{
-        "",
-        "/",
-        "solopass",
-        "./solopass",
-        "/opt/my apps/solopass",
-        "/opt/solopass %u",
-        "/opt/solopass\nExec=/bin/sh",
-        "/opt/solopass;reboot",
-        "/opt/\"solopass\"",
-    };
+    var temporary = testing.tmpDir(temporary_options);
+    defer temporary.cleanup();
 
-    const autostart: Autostart = try .init("/nonexistent");
+    var buffer: [Autostart.path_bytes_max]u8 = undefined;
 
-    for (unsafe) |executable| {
-        try testing.expect(!is_safe(executable));
-        try testing.expectError(error.ExecutableUnsafe, autostart.enable(io, executable));
-    }
+    const autostart: Autostart = try .init(try test_directory(&temporary, &buffer), .none);
 
-    try testing.expect(is_safe("/home/user/.local/bin/solopass-0.1_x86+64"));
+    try testing.expectError(error.ServiceMissing, autostart.enable(io));
+    try testing.expect(!autostart.is_enabled(io));
+
+    try testing.expectError(
+        error.FileNotFound,
+        Dir.accessAbsolute(io, autostart.wants_directory(), access_options),
+    );
 }
 
-test "a directory fits only while the entry path stays within its bound" {
+test "a directory fits only while the link path stays within its bound" {
     var directory: [Autostart.path_bytes_max]u8 = @splat('a');
 
     directory[0] = '/';
 
-    const fitting = directory[0 .. Autostart.path_bytes_max - entry_suffix.len];
-    const autostart: Autostart = try .init(fitting);
+    const fitting = directory[0 .. Autostart.path_bytes_max - link_suffix.len];
+    const autostart: Autostart = try .init(fitting, .none);
 
-    try testing.expectEqual(Autostart.path_bytes_max, autostart.path_length);
-    try testing.expectError(error.NameTooLong, Autostart.init(directory[0 .. fitting.len + 1]));
-    try testing.expectError(error.NameTooLong, Autostart.init(&directory));
+    try testing.expectEqual(Autostart.path_bytes_max, autostart.link_length);
+    const overlong = directory[0 .. fitting.len + 1];
+
+    try testing.expectError(error.NameTooLong, Autostart.init(overlong, .none));
+    try testing.expectError(error.NameTooLong, Autostart.init(&directory, .none));
 }
