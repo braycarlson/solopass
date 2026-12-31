@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="156" height="192.37" viewBox="50 31.82 156 192.37" role="img" aria-label="solopass">
+    <title>solopass</title>
+    <defs>
+        <linearGradient id="solopass-upper" gradientUnits="userSpaceOnUse" x1="206" y1="27.29" x2="86" y2="178.73">
+            <stop offset="0" stop-color="#C6CBFF"/>
+            <stop offset="0.3" stop-color="#7C86FF"/>
+            <stop offset="0.68" stop-color="#4B45EE"/>
+            <stop offset="1" stop-color="#3427C4"/>
+        </linearGradient>
+        <linearGradient id="solopass-lower" gradientUnits="userSpaceOnUse" x1="206" y1="27.29" x2="86" y2="178.73">
+            <stop offset="0" stop-color="#FFD9B8"/>
+            <stop offset="0.3" stop-color="#FF9068"/>
+            <stop offset="0.68" stop-color="#FF4F62"/>
+            <stop offset="1" stop-color="#CE2268"/>
+        </linearGradient>
+        <linearGradient id="solopass-shade" gradientUnits="userSpaceOnUse" x1="86" y1="168.84" x2="72.69" y2="147.3">
+            <stop offset="0" stop-color="#14062E" stop-opacity="0.78"/>
+            <stop offset="0.35" stop-color="#14062E" stop-opacity="0.42"/>
+            <stop offset="0.7" stop-color="#14062E" stop-opacity="0.12"/>
+            <stop offset="1" stop-color="#14062E" stop-opacity="0"/>
+        </linearGradient>
+    </defs>
+    <path fill="url(#solopass-upper)" d="M70 178.73L70 137.22A46.4 46.4 0 0 1 92.01 97.75L197.3 32.67A5.7 5.7 0 0 1 206 37.52L206 61.73A5.7 5.7 0 0 1 203.3 66.58L108.83 124.97A14.4 14.4 0 0 0 102 137.22L102 158.95Z"/>
+    <path fill="url(#solopass-shade)" d="M70 178.73L70 137.22A46.4 46.4 0 0 1 92.01 97.75L197.3 32.67A5.7 5.7 0 0 1 206 37.52L206 61.73A5.7 5.7 0 0 1 203.3 66.58L108.83 124.97A14.4 14.4 0 0 0 102 137.22L102 158.95Z"/>
+    <path transform="rotate(180 128 128)" fill="url(#solopass-lower)" d="M70 178.73L70 137.22A46.4 46.4 0 0 1 92.01 97.75L197.3 32.67A5.7 5.7 0 0 1 206 37.52L206 61.73A5.7 5.7 0 0 1 203.3 66.58L108.83 124.97A14.4 14.4 0 0 0 102 137.22L102 158.95Z"/>
+    <path transform="rotate(180 128 128)" fill="url(#solopass-shade)" d="M70 178.73L70 137.22A46.4 46.4 0 0 1 92.01 97.75L197.3 32.67A5.7 5.7 0 0 1 206 37.52L206 61.73A5.7 5.7 0 0 1 203.3 66.58L108.83 124.97A14.4 14.4 0 0 0 102 137.22L102 158.95Z"/>
+</svg>

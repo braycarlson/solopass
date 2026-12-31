@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="solopass">
+    <title>solopass</title>
+    <defs>
+        <linearGradient id="solopass-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="256">
+            <stop offset="0" stop-color="#171B26"/>
+            <stop offset="1" stop-color="#0A0C12"/>
+        </linearGradient>
+    </defs>
+    <rect width="256" height="256" rx="56.25" fill="url(#solopass-tile)"/>
+    <defs>
+        <linearGradient id="solopass-upper" gradientUnits="userSpaceOnUse" x1="194" y1="42.58" x2="92.5" y2="170.93">
+            <stop offset="0" stop-color="#C6CBFF"/>
+            <stop offset="0.3" stop-color="#7C86FF"/>
+            <stop offset="0.68" stop-color="#4B45EE"/>
+            <stop offset="1" stop-color="#3427C4"/>
+        </linearGradient>
+        <linearGradient id="solopass-lower" gradientUnits="userSpaceOnUse" x1="194" y1="42.58" x2="92.5" y2="170.93">
+            <stop offset="0" stop-color="#FFD9B8"/>
+            <stop offset="0.3" stop-color="#FF9068"/>
+            <stop offset="0.68" stop-color="#FF4F62"/>
+            <stop offset="1" stop-color="#CE2268"/>
+        </linearGradient>
+        <linearGradient id="solopass-shade" gradientUnits="userSpaceOnUse" x1="92.5" y1="162.59" x2="81.19" y2="144.28">
+            <stop offset="0" stop-color="#14062E" stop-opacity="0.78"/>
+            <stop offset="0.35" stop-color="#14062E" stop-opacity="0.42"/>
+            <stop offset="0.7" stop-color="#14062E" stop-opacity="0.12"/>
+            <stop offset="1" stop-color="#14062E" stop-opacity="0"/>
+        </linearGradient>
+    </defs>
+    <path fill="url(#solopass-upper)" d="M79 170.93L79 135.65A39.44 39.44 0 0 1 97.71 102.1L186.61 47.15A4.84 4.84 0 0 1 194 51.27L194 71.86A4.84 4.84 0 0 1 191.7 75.98L111.81 125.36A12.24 12.24 0 0 0 106 135.77L106 154.25Z"/>
+    <path fill="url(#solopass-shade)" d="M79 170.93L79 135.65A39.44 39.44 0 0 1 97.71 102.1L186.61 47.15A4.84 4.84 0 0 1 194 51.27L194 71.86A4.84 4.84 0 0 1 191.7 75.98L111.81 125.36A12.24 12.24 0 0 0 106 135.77L106 154.25Z"/>
+    <path transform="rotate(180 128 128)" fill="url(#solopass-lower)" d="M79 170.93L79 135.65A39.44 39.44 0 0 1 97.71 102.1L186.61 47.15A4.84 4.84 0 0 1 194 51.27L194 71.86A4.84 4.84 0 0 1 191.7 75.98L111.81 125.36A12.24 12.24 0 0 0 106 135.77L106 154.25Z"/>
+    <path transform="rotate(180 128 128)" fill="url(#solopass-shade)" d="M79 170.93L79 135.65A39.44 39.44 0 0 1 97.71 102.1L186.61 47.15A4.84 4.84 0 0 1 194 51.27L194 71.86A4.84 4.84 0 0 1 191.7 75.98L111.81 125.36A12.24 12.24 0 0 0 106 135.77L106 154.25Z"/>
+</svg>

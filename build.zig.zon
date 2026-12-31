@@ -1,0 +1,25 @@
+.{
+    .name = .solopass,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xb163519335f91937,
+    .paths = .{
+        "assets",
+        "build.zig",
+        "build.zig.zon",
+        "contrib",
+        "LICENSE",
+        "src",
+    },
+    .dependencies = .{
+        .ghost = .{
+            .path = "../ghost",
+        },
+        .json = .{
+            .path = "../json-zig",
+        },
+        .umbra = .{
+            .path = "../umbra",
+        },
+    },
+}

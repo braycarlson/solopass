@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="solopass">
+    <title>solopass</title>
+    <defs>
+        <linearGradient id="solopass-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="256">
+            <stop offset="0" stop-color="#171B26"/>
+            <stop offset="1" stop-color="#0A0C12"/>
+        </linearGradient>
+    </defs>
+    <rect width="256" height="256" rx="56.25" fill="url(#solopass-tile)"/>
+    <defs>
+        <linearGradient id="solopass-upper" gradientUnits="userSpaceOnUse" x1="208" y1="33.6" x2="80" y2="180.4">
+            <stop offset="0" stop-color="#C6CBFF"/>
+            <stop offset="0.3" stop-color="#7C86FF"/>
+            <stop offset="0.68" stop-color="#4B45EE"/>
+            <stop offset="1" stop-color="#3427C4"/>
+        </linearGradient>
+        <linearGradient id="solopass-lower" gradientUnits="userSpaceOnUse" x1="208" y1="33.6" x2="80" y2="180.4">
+            <stop offset="0" stop-color="#FFD9B8"/>
+            <stop offset="0.3" stop-color="#FF9068"/>
+            <stop offset="0.68" stop-color="#FF4F62"/>
+            <stop offset="1" stop-color="#CE2268"/>
+        </linearGradient>
+    </defs>
+    <path fill="url(#solopass-upper)" d="M64 180.4L64 127.45A35.36 35.36 0 0 1 83.55 95.83L199.14 38.03A6.12 6.12 0 0 1 208 43.5L208 63.82A6.12 6.12 0 0 1 204.62 69.29L100.51 121.34A8.16 8.16 0 0 0 96 128.64L96 164.4Z"/>
+    <path transform="rotate(180 128 128)" fill="url(#solopass-lower)" d="M64 180.4L64 127.45A35.36 35.36 0 0 1 83.55 95.83L199.14 38.03A6.12 6.12 0 0 1 208 43.5L208 63.82A6.12 6.12 0 0 1 204.62 69.29L100.51 121.34A8.16 8.16 0 0 0 96 128.64L96 164.4Z"/>
+</svg>
